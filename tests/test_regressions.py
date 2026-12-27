@@ -306,6 +306,21 @@ class PipelineCase(unittest.TestCase):
         self.assertEqual(card["personality"], "冷靜\n毒舌")
         self.assertIn("x", card["tags"])
 
+    def test_example_dialogue_format(self):
+        fixed = "<START>\n{{user}}: 早\n{{char}}: 「嗯。」\n<START>\n{{user}}: 謝謝\n{{char}}: 「少來。」"
+        for raw in (
+            fixed,
+            "{{user}}：早\n林夜：「嗯。」\n\n<start>\n{{user}}：謝謝\n{{char}}：「少來。」",
+            "<START> {{user}}: 早\n{{char}}: 「嗯。」<START>{{user}}: 謝謝\n{{char}}: 「少來。」",
+        ):
+            self.assertEqual(cards.normalize_examples(raw, "林夜"), fixed)
+        self.assertEqual(cards.normalize_examples("[待補完：mes_example]", "林夜"), "[待補完：mes_example]")
+
+    def test_writing_rules_reach_card_and_greeting(self):
+        card = dict(name="n", description="d", personality="p", mes_example="m", first_mes="f")
+        for messages in (prompts.build_card_messages("林夜", "x"), prompts.build_greeting_messages(card, "s")):
+            self.assertIn(prompts.WRITING_RULES.strip(), messages[1]["content"])
+
     def test_multiple_greeting_styles(self):
         Path("data/roles_json").mkdir(parents=True)
         Path("data/roles_json/林夜.json").write_text('[{"name": "林夜", "aliases": []}]')

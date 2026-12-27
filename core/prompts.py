@@ -39,6 +39,13 @@ CARD_CUSTOM_2 = """
 WORLDBOOK_CUSTOM_1 = """
 """
 
+# 文筆要求：套用在開場白與對話範例，用來避開常見的 AI 腔，可自行增減。
+# 不宜太長：較弱的模型看到越多禁用的寫法，反而越容易寫出來。
+WRITING_RULES = """\
+- 敘述不要用破折號「——」
+- 不要寫「不急不緩」「不輕不重」這種「不…不…」的句子
+- 不要寫「聲音很輕」這種形容聲音的套話，直接寫角色做了什麼、說了什麼"""
+
 
 # ============================================================
 #  共用
@@ -151,7 +158,7 @@ _CHARACTER_SCHEMA = """\
       "personality": "是什麼樣的人，在意什麼、討厭什麼，對不同人的態度有什麼不同",
       "moments": ["發生什麼事 → 這個角色怎麼做、怎麼說"],
       "speech_pattern": "語氣、口頭禪、怎麼稱呼自己和別人",
-      "quotes": ["這個角色說過的原文台詞，一字不改"],
+      "quotes": ["（對誰、在什麼情況下說）原文台詞，一字不改"],
       "relationships": "和誰是什麼關係、怎麼看待對方",
       "background": "身份、能力、經歷、目標"
     }
@@ -319,17 +326,17 @@ _CARD_STYLES = {
 - description 約 400～700 字
 - personality 約 250～450 字，一行寫一項
 - first_mes 約 150～300 字
-- mes_example 寫 2 段對話""",
+- mes_example 寫 2 段，{{char}} 每次回應約 80～150 字""",
     "immersive": """\
 - description 約 600～1000 字，寫得有畫面感
 - personality 約 400～700 字，寫出角色矛盾的一面
 - first_mes 約 300～500 字，描寫環境與氣氛
-- mes_example 寫 3 段情緒不同的對話""",
+- mes_example 寫 3 段，{{char}} 每次回應約 150～250 字""",
     "concise": """\
 - description 約 120～200 字
 - personality 約 60～100 字，寫 3～5 個特質
 - first_mes 約 60～120 字
-- mes_example 寫 1 段對話""",
+- mes_example 寫 2 段，{{char}} 每次回應約 40～80 字""",
     "custom_1": CARD_CUSTOM_1,
     "custom_2": CARD_CUSTOM_2,
 }
@@ -341,7 +348,7 @@ _CARD_SCHEMA = """\
   "personality": "性格、弱點、對不同人的態度、說話習慣",
   "scenario": "{{char}} 和 {{user}} 在什麼情況下相遇，約 100 字",
   "first_mes": "開場白",
-  "mes_example": "<START>\\n{{user}}: 使用者的話\\n{{char}}: 角色的回應，語氣參考原文台詞",
+  "mes_example": "<START>\\n{{user}}: 使用者的話\\n{{char}}: 角色的動作和台詞\\n<START>\\n{{user}}: 另一個情境的話\\n{{char}}: 角色的動作和台詞",
   "creator_notes": "給使用者的一句建議",
   "tags": ["性別", "性格", "身份"]
 }"""
@@ -362,6 +369,12 @@ _GREETING_RULES = """\
 - 結尾要讓 {{user}} 有話可接"""
 
 
+_EXAMPLE_RULES = """\
+- 每一段都用 <START> 開頭，各段的情境和情緒要不同
+- {{user}} 只說一兩句，{{char}} 的回應要有動作和台詞，台詞用「」
+- 台詞優先直接用「原文台詞」裡的句子，不夠再模仿語氣補寫。括號裡是當時的情況，不要抄進去"""
+
+
 def greeting_styles() -> list[str]:
     """回傳要生成的開場白風格說明。第一個是主要開場白，其餘是替代開場白。"""
     styles = get("greeting_styles") or ["scene"]
@@ -379,6 +392,8 @@ def build_card_messages(character_name: str, summary: str) -> list[dict]:
         f"規則：\n{_CARD_RULES}\n\n"
         f"篇幅：\n{style}\n\n"
         f"開場白 first_mes：\n- 風格：{greeting_styles()[0]}\n{_GREETING_RULES}\n\n"
+        f"對話範例 mes_example：\n{_EXAMPLE_RULES}\n\n"
+        f"開場白和對話範例的文筆：\n{WRITING_RULES.strip()}\n\n"
         f"{_JSON_RULES}\n\n"
         f"格式：\n{_CARD_SCHEMA}"
     )
@@ -396,6 +411,7 @@ def build_greeting_messages(card: dict, style: str) -> list[dict]:
         f"<已有的開場白>\n{card['first_mes']}\n</已有的開場白>\n\n"
         "請為 {{char}} 再寫一則開場白，場景要和已有的不同，長度差不多。\n\n"
         f"- 風格：{style}\n{_GREETING_RULES}\n"
+        f"{WRITING_RULES.strip()}\n"
         "- 用 {{char}} 代表角色，用 {{user}} 代表使用者\n"
         "- 使用和角色卡相同的語言與字形\n\n"
         "只輸出開場白本身，不要加標題或說明。"

@@ -7,6 +7,7 @@
 # 成功 → data/cards/{角色名}.json
 # 失敗 → data/cards_draft/{角色名}.json（草稿卡，保留原始資料供手動補完）
 
+import re
 import time
 from pathlib import Path
 
@@ -56,7 +57,9 @@ def build_chara_card_v3(data: dict, novel_title: str, creator: str) -> dict:
             "first_mes":   _safe_str(data.get("first_mes",   "")),
 
             # 對話範例（傳統格式）
-            "mes_example": _safe_str(data.get("mes_example", "")),
+            "mes_example": normalize_examples(
+                _safe_str(data.get("mes_example", "")), _safe_str(data.get("name", ""))
+            ),
 
             # 規範要求的陣列欄位
             "alternate_greetings":  [],
@@ -76,6 +79,21 @@ def build_chara_card_v3(data: dict, novel_title: str, creator: str) -> dict:
             "extensions": {},
         },
     }
+
+
+def normalize_examples(text: str, name: str) -> str:
+    """
+    整理對話範例的格式：說話者統一成 {{user}}: / {{char}}:，每段以獨立一行的 <START> 開頭。
+    SillyTavern 靠 <START> 分段，模型漏寫或寫成全形冒號時在這裡補正。
+    """
+    text = re.sub(r"[ \t]*<start>\s*", "\n<START>\n", text, flags=re.IGNORECASE).strip()
+    speaker = r"\{\{char\}\}" + (f"|{re.escape(name)}" if name else "")
+    text = re.sub(rf"^[ \t]*(?:{speaker})[ \t]*[：:][ \t]*", "{{char}}: ", text, flags=re.MULTILINE)
+    text = re.sub(r"^[ \t]*\{\{user\}\}[ \t]*[：:][ \t]*", "{{user}}: ", text, flags=re.MULTILINE)
+    text = re.sub(r"\n{2,}<START>", "\n<START>", text)
+    if "{{char}}: " in text and not text.startswith("<START>"):
+        text = "<START>\n" + text
+    return text
 
 
 def _safe_str(val) -> str:
