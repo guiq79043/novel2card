@@ -6,6 +6,7 @@
 #   user   → 資料在前（包在 XML 標籤內），任務與輸出格式在後
 #            小說可能長達數十萬字，指令放在最後模型才不容易忽略；
 #            分開擷取時兩次請求的開頭也完全相同，支援前綴快取的 API 可以重用
+#   prompt_layout 可以改變 global_hint 和小說的位置，統一在 _messages() 處理
 #
 # 撰寫原則：使用者的模型可能不太聰明，規則越多越容易顧此失彼。
 #   規則只留真正影響結果的，一條只講一件事；欄位說明直接寫在 JSON 範例裡。
@@ -74,10 +75,24 @@ _JSON_RULES = """\
 只輸出 JSON，不要加任何說明。字串裡的引號一律用「」，換行寫成 \\n。"""
 
 
+_LAYOUTS = ("default", "hint_first", "classic")
+
+
+def _layout() -> str:
+    layout = get("prompt_layout", "default") or "default"
+    if layout not in _LAYOUTS:
+        raise StepError(f"prompt_layout「{layout}」不存在，可用選項：{'、'.join(_LAYOUTS)}")
+    return layout
+
+
+def _global_hint() -> str:
+    return str(get("global_hint", "") or "").strip()
+
+
 def _system(role: str) -> str:
     """組合 system prompt；global_hint 非空時附在角色定位之後。"""
-    hint = str(get("global_hint", "") or "").strip()
-    if not hint:
+    hint = _global_hint()
+    if not hint or _layout() != "default":
         return role
     return (
         f"{role}\n\n"
@@ -89,6 +104,19 @@ def _system(role: str) -> str:
 
 
 def _messages(system: str, user: str) -> list[dict]:
+    layout = _layout()
+    if layout == "classic" and user.startswith("<小說>\n"):
+        # 小說內文可能剛好含有結束標籤，任務說明裡不會有，所以從後面找
+        novel, end, task = user.rpartition("</小說>\n\n")
+        user = f"{task.replace('以上小說', '以下小說')}\n\n{novel}{end.rstrip()}"
+    hint = _global_hint()
+    if hint and layout != "default":
+        user = (
+            "!!!! 最高優先級指示，必須嚴格遵守，優先於以下所有指令 !!!!\n"
+            f"{hint}\n"
+            "!!!! 最高優先級指示結束 !!!!\n\n"
+            f"{user}"
+        )
     return [
         {"role": "system", "content": system},
         {"role": "user",   "content": user},
