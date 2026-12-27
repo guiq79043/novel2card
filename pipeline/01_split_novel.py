@@ -111,6 +111,7 @@ _NOVEL_DATA = [
     ("card_output_dir",      "data/cards"),
     ("draft_card_dir",       "data/cards_draft"),
     ("worldbook_output_dir", "data/worldbook"),
+    ("trial_dir",            "data/trial"),
 ]
 
 

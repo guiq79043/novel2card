@@ -92,6 +92,7 @@ def user_text(body):
 class PipelineCase(unittest.TestCase):
     def setUp(self):
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), FakeAPI)
+        self.server.handle_error = lambda *_: None  # 客戶端中途切斷連線是正常情況
         threading.Thread(target=self.server.serve_forever, args=(0.01,), daemon=True).start()
         self.dir = tempfile.mkdtemp()
         self.old_cwd = os.getcwd()
@@ -178,7 +179,7 @@ class PipelineCase(unittest.TestCase):
         self.assertIn("合計：3 次請求", text)
 
         # 被拒絕的請求不計；中途中斷的請求計入，但標示未回報
-        FakeAPI.reply = lambda b: (401, "bad key")
+        FakeAPI.reply = lambda b: (403, "blocked")
         self.call()
         FakeAPI.reply = lambda b: ("重複" * 5000, "stop")
         self.configure(retry_limit=1)
@@ -529,6 +530,96 @@ class PipelineCase(unittest.TestCase):
         self.assertEqual(len(focused), 1)
         self.assertEqual(focused[0]["aliases"], ["小夜", "阿夜", "夜哥"])
         self.assertNotIn("夜哥", [e["原始名字"] for e in entries])  # 已被重點擷取取代
+
+    def test_setup_errors_stop_immediately(self):
+        self.split_into(6)
+        for error in ((401, "bad key"), (402, "Insufficient Balance"), (404, "no route"),
+                      (400, "Model Not Exist"), (429, "insufficient_quota")):
+            for workers in (1, 3):
+                self.configure(max_workers=workers)
+                FakeAPI.requests = []
+                FakeAPI.reply = lambda b: error
+                with self.assertRaises(StepError):
+                    characters.main()
+                self.assertLessEqual(len(FakeAPI.requests), workers)
+        # 沒有任何一段被標記為失敗，修正後可以接續
+        self.assertFalse(Path("data/progress_characters.json").exists())
+
+        # 只和內容有關的錯誤不影響其他段落
+        FakeAPI.reply = lambda b: (400, "content risk") if "\n01字" in user_text(b) else ok({"characters": []})
+        with self.assertRaises(StepError):
+            characters.main()
+        self.assertEqual(len(list(Path("data/responses/characters").glob("*.json"))), 5)
+
+    # ---------- 試跑、重做、資料量 ----------
+
+    def test_trial_shares_extraction_but_not_cards(self):
+        self.split_into(5)
+        self.configure(minor_role_threshold=0)
+        FakeAPI.reply = lambda b: ok({"name": "林夜", "description": "d"}) if "製作角色卡" in user_text(b) \
+            else ok({"characters": [{"name": "林夜", "background": user_text(b)[5:20]}]})
+        try:
+            config.set_overrides({"test_chunks": 2, "role_output_dir": "data/trial/roles_json",
+                                  "card_output_dir": "data/trial/cards"})
+            for step in (characters, merge, cards):
+                step.main()
+            self.assertEqual(len(FakeAPI.requests), 3)
+            self.assertTrue(Path("data/trial/cards/林夜.json").exists())
+            self.assertFalse(Path("data/cards/林夜.json").exists())
+        finally:
+            config.set_overrides({})
+        characters.main()
+        self.assertEqual(len(FakeAPI.requests), 6)  # 只補剩下的 3 段
+
+        # 正式跑完之後再試跑，仍然只使用前幾段，也不會動到其他段落
+        try:
+            config.set_overrides({"test_chunks": 2, "role_output_dir": "data/trial/roles_json"})
+            characters.main()
+            merge.main()
+            self.assertEqual(len(read_json("data/trial/roles_json/林夜.json")), 2)
+        finally:
+            config.set_overrides({})
+        self.assertEqual(len(list(Path("data/responses/characters").glob("*.json"))), 5)
+
+    def test_redo_only_chosen_characters(self):
+        Path("data/roles_json").mkdir(parents=True)
+        for name in ("甲", "乙"):
+            Path(f"data/roles_json/{name}.json").write_text(json.dumps([{"name": name}]))
+        FakeAPI.reply = lambda b: ok({"name": "x", "description": "d"})
+        cards.main()
+        try:
+            config.set_overrides({"only_characters": ["乙"]})
+            cards.main()
+        finally:
+            config.set_overrides({})
+        self.assertEqual(len(FakeAPI.requests), 3)
+        self.assertIn("請為「乙」", user_text(FakeAPI.requests[-1]))
+
+    def test_character_data_limit(self):
+        entries = [{"name": "林夜", "來源": f"chunk_{i:03d}", "aliases": ["夜哥"], "appearance": "黑髮",
+                    "moments": [f"片段{i:03d}" + "字" * 95], "quotes": [f"台詞{i:03d}" + "字" * 95],
+                    "background": f"經歷{i:03d}", "changes": [f"變化{i:03d}"]} for i in range(1, 101)]
+        limited = cards.limit_entries(entries, 5000)
+        text = cards.build_character_summary(limited, "林夜")
+        self.assertEqual((text.count("黑髮"), text.count("夜哥")), (1, 1))       # 重複的只留一次
+        self.assertEqual((text.count("經歷0") + text.count("經歷1"), text.count("變化0") + text.count("變化1")), (100, 100))
+        picked = [i for i in range(1, 101) if f"片段{i:03d}" in text]
+        self.assertEqual((picked[0], picked[-1]), (1, 100))
+        self.assertLess(max(b - a for a, b in zip(picked, picked[1:])), 10)      # 分布平均
+        self.assertGreater(len(picked), sum(f"台詞{i:03d}" in text for i in range(1, 101)))
+        body = sum(len(str(v)) for e in limited for f in ("moments", "quotes", "background") for v in
+                   (e[f] if isinstance(e[f], list) else [e[f]]))
+        self.assertLessEqual(body, 5000)
+        self.assertEqual(entries[0]["aliases"], ["夜哥"])                        # 沒有改到原始資料
+
+        # 預設關閉；開啟後才會套用
+        for enabled in (False, True):
+            self.configure(limit_character_data=enabled, character_data_max_chars=5000, force_overwrite=True)
+            Path("data/roles_json").mkdir(parents=True, exist_ok=True)
+            Path("data/roles_json/林夜.json").write_text(json.dumps(entries))
+            FakeAPI.reply = lambda b: ok({"name": "林夜", "description": "d"})
+            cards.main()
+            self.assertEqual(user_text(FakeAPI.requests[-1]).count("片段") > 90, not enabled)
 
     # ---------- 併發 ----------
 

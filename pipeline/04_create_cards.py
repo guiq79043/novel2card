@@ -15,14 +15,14 @@ from core.config import get, load_config, max_tokens_for, require_settings
 from core.errors import StepError
 from core.file_utils import (
     read_json, write_json, list_files,
-    safe_filename, ensure_dirs,
+    chunk_number, safe_filename, ensure_dirs,
 )
 from core.api_client import (
     make_analyze_client, call_api,
     parse_json_response,
 )
 from core.prompts import (
-    CHARACTER_FIELDS, build_card_messages, build_greeting_messages, greeting_styles,
+    CHARACTER_FIELDS, CHARACTER_LIST_FIELDS, build_card_messages, build_greeting_messages, greeting_styles,
 )
 import core.logger as log
 import core.parallel as parallel
@@ -209,11 +209,81 @@ def entries_until(entries: list, last_chunk: int) -> list:
     if last_chunk <= 0:
         return entries
 
-    def chunk_number(entry) -> int:
-        match = re.search(r"\d+", str(entry.get("來源", ""))) if isinstance(entry, dict) else None
-        return int(match.group()) if match else 0
+    return [
+        e for e in entries
+        if not isinstance(e, dict) or chunk_number(e.get("來源")) <= last_chunk
+    ]
 
-    return [e for e in entries if chunk_number(e) <= last_chunk]
+
+# ============================================================
+#  資料量控制（limit_character_data）
+# ============================================================
+
+# 各欄位分到的篇幅比例。片段和台詞最能看出個性，分到最多
+_FIELD_WEIGHTS = {"moments": 3, "quotes": 2}
+
+
+def _spread(texts: list[str], budget: int) -> set[int]:
+    """在篇幅內平均挑選前、中、後期的項目，回傳選中的位置。一定包含最後一項。"""
+    last = len(texts) - 1
+    for count in range(len(texts), 1, -1):
+        picked = {round(i * last / (count - 1)) for i in range(count)}
+        if sum(len(texts[i]) for i in picked) <= budget:
+            return picked
+    return {last}
+
+
+def limit_entries(entries: list, max_chars: int) -> list:
+    """
+    資料太長時，由程式挑選要送給模型的內容。
+
+    只挑選、不改寫：留下的都是擷取時的原句。先去掉完全重複的內容，
+    仍然太長的欄位再從故事前、中、後期平均挑選。狀態變化一律完整保留。
+    """
+    # 每個欄位的所有內容：{欄位: [(第幾筆, 內容)]}。重複的只留最後一次，因為後面的狀態較新
+    fields: dict[str, list[tuple[int, str]]] = {}
+    for field in ("aliases", *CHARACTER_FIELDS):
+        latest: dict[str, int] = {}
+        for index, entry in enumerate(entries):
+            value = entry.get(field) if isinstance(entry, dict) else None
+            for text in value if isinstance(value, list) else [value]:
+                if text:
+                    latest.pop(str(text), None)
+                    latest[str(text)] = index
+        fields[field] = [(index, text) for text, index in latest.items()]
+
+    # 篇幅夠用的欄位全部保留，把沒用完的額度讓給其他欄位
+    sizes = {f: sum(len(t) for _, t in items) for f, items in fields.items()}
+    budget = max_chars - sizes.pop("aliases")
+    while sizes:
+        weight = sum(_FIELD_WEIGHTS.get(f, 1) for f in sizes)
+        share  = {f: max(0, budget) * _FIELD_WEIGHTS.get(f, 1) // weight for f in sizes}
+        fits   = [f for f in sizes if sizes[f] <= share[f]]
+        if not fits:
+            for field in sizes:
+                items = fields[field]
+                picked = _spread([t for _, t in items], share[field])
+                fields[field] = [item for i, item in enumerate(items) if i in picked]
+            break
+        for field in fits:
+            budget -= sizes.pop(field)
+
+    keep = {(field, index, text) for field, items in fields.items() for index, text in items}
+    limited = []
+    for index, entry in enumerate(entries):
+        if not isinstance(entry, dict):
+            limited.append(entry)
+            continue
+        entry = dict(entry)
+        for field in fields:
+            value = entry.get(field)
+            if field == "aliases" or field in CHARACTER_LIST_FIELDS:
+                values = value if isinstance(value, list) else [value]
+                entry[field] = [v for v in values if (field, index, str(v)) in keep]
+            elif (field, index, str(value)) not in keep:
+                entry[field] = ""
+        limited.append(entry)
+    return limited
 
 
 # ============================================================
@@ -262,6 +332,12 @@ def process_single_character(
     成功回傳 chara_card_v3 dict，失敗回傳 None。
     """
     summary = build_character_summary(entries, character_name)
+    max_chars = int(get("character_data_max_chars", 30000) or 0)
+    if get("limit_character_data", False) and 0 < max_chars < len(summary):
+        original = len(summary)
+        entries = limit_entries(entries, max_chars)
+        summary = build_character_summary(entries, character_name)
+        log.info(f"{character_name}：資料 {original:,} 字，挑選後 {len(summary):,} 字")
 
     raw_content = call_api(
         client=client,
@@ -364,6 +440,12 @@ def main():
     skip_count    = 0
     draft_count   = 0
     error_count   = 0
+
+    # 重做指定角色時，只處理這些人，而且一律重新生成
+    only = get("only_characters") or []
+    if only:
+        role_files = [f for f in role_files if f.stem in only]
+        force_overwrite = True
 
     # 先挑出需要生成的角色：{角色名: (資料, 角色卡路徑, 草稿路徑)}
     jobs: dict[str, tuple[list, Path, Path]] = {}

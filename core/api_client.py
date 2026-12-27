@@ -11,6 +11,7 @@ from typing import Any, Callable
 import core.logger as log
 import core.usage as usage
 from core.config import get, max_tokens_for
+from core.errors import StepError
 from core.http_client import ApiError, ChatClient, check_abort
 from core.prompts import build_repair_messages
 
@@ -148,7 +149,22 @@ _LOOP_MAX_PERIOD = 400
 _LOOP_CHECK_STEP = 1000
 
 # 這些錯誤重試也不會成功（請求格式、金鑰、權限、模型名稱）
-_FATAL_STATUS = {400, 401, 403, 404, 422}
+_FATAL_STATUS = {400, 401, 402, 403, 404, 422}
+
+# 這些錯誤和內容無關，換下一段也一樣會失敗，必須中止整個步驟：
+# 金鑰錯誤、餘額不足、網址或模型名稱錯誤。
+# 400、403 不能一概而論，可能只是這一段太長或被內容審查擋下，需要看訊息判斷
+_SETUP_STATUS = {401, 402, 404}
+_SETUP_HINTS  = ("insufficient_quota", "insufficient balance", "model not exist", "api key")
+
+
+def _is_setup_error(e: Exception) -> bool:
+    if not isinstance(e, ApiError):
+        return False
+    if e.fatal or e.status in _SETUP_STATUS:
+        return True
+    body = e.body.lower()
+    return e.status in (400, 403, 429) and any(hint in body for hint in _SETUP_HINTS)
 
 # 可有可無的參數：API 不接受時拿掉重送，並記住 (模型, 參數) 之後不再嘗試
 _OPTIONAL_PARAMS = ("temperature", "stream_options")
@@ -260,6 +276,7 @@ def call_api(
     - 輸出被截斷或為空時視為失敗，不會把殘缺結果交給後續步驟
 
     回傳純文字內容，失敗時回傳 None。
+    設定或帳戶有問題（重試或換一段都沒用）時拋出 StepError。
     """
     retry_limit = max(1, int(get("retry_limit", 3)))
     params = dict(
@@ -308,8 +325,15 @@ def call_api(
                 del params[rejected]
                 continue
 
-            if status in _FATAL_STATUS or getattr(e, "fatal", False):
-                log.error(f"API 請求無法完成，請檢查設定：{err_str}")
+            if _is_setup_error(e):
+                raise StepError(
+                    f"API 設定或帳戶有問題，已停止：{err_str}\n"
+                    f"  → 模型：{model}\n"
+                    "  → 請檢查 config.yaml 的 api_key、api_base、model，以及帳戶餘額\n"
+                    "  → 已完成的部分會保留，修正後重跑即可接續"
+                ) from None
+            if status in _FATAL_STATUS:
+                log.error(f"API 拒絕請求：{err_str}")
                 return None
             if attempt >= retry_limit:
                 log.error(f"API 呼叫失敗（第 {attempt} 次，已達上限）：{err_str}")

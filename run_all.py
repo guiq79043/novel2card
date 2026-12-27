@@ -59,6 +59,14 @@ MAIN_MENU = [
      "手動選擇要執行哪些步驟",
      "step_select"),
 
+    ("t", "試跑",
+     "只用前幾段快速看看角色卡的效果，不影響正式結果",
+     "trial"),
+
+    ("r", "重做指定角色",
+     "只重新生成選中的角色卡，適合比較不同設定",
+     "redo"),
+
     ("u", "消耗統計",
      "查看目前這本小說用了多少 token",
      "usage"),
@@ -232,10 +240,11 @@ def print_flow_preview(step_keys: list[str]):
 #  模組執行
 # ============================================================
 
-def run_step(step_key: str) -> bool:
+def run_step(step_key: str, overrides: dict | None = None) -> bool:
     """
     執行單一步驟。
     動態 import 對應模組並呼叫 main()。
+    overrides 是只對這次執行有效的設定，不會寫回 config.yaml。
     回傳 True 代表成功。
     """
     step_map = {s[0]: (s[1], s[3]) for s in STEPS}
@@ -263,6 +272,8 @@ def run_step(step_key: str) -> bool:
                 del _sys.modules[_mod_name]
 
         from core.errors import StepError
+        from core.config import set_overrides
+        set_overrides(overrides or {})
 
         # 處理模組名稱含數字前綴的情況（如 pipeline.01_split_novel）
         mod = importlib.import_module(module_path)
@@ -286,7 +297,7 @@ def run_step(step_key: str) -> bool:
         return False
 
 
-def run_steps(step_keys: list[str]):
+def run_steps(step_keys: list[str], overrides: dict | None = None):
     """依序執行多個步驟，任一步驟失敗時詢問是否繼續。"""
     total   = len(step_keys)
     success = 0
@@ -296,7 +307,7 @@ def run_steps(step_keys: list[str]):
         step_name = {s[0]: s[1] for s in STEPS}.get(key, key)
         print(dim(f"\n  步驟 {i}/{total}"))
 
-        ok = run_step(key)
+        ok = run_step(key, overrides)
         if ok:
             success += 1
         else:
@@ -568,6 +579,11 @@ def run_setup():
     cfg["track_changes"] = _ask_bool("追蹤角色隨劇情的變化", False)
     print()
 
+    print(dim("  長篇主角的資料可能有十萬字，模型容易抓不到重點"))
+    print(dim("  開啟後，超過 30000 字時由程式平均挑選前、中、後期的內容（不改寫，不多花請求）"))
+    cfg["limit_character_data"] = _ask_bool("限制送給模型的角色資料量", False)
+    print()
+
     cfg["alias_merge"] = _ask_bool("啟用別名自動合併（讓模型判斷哪些名字是同一個角色）", True)
     if cfg["alias_merge"]:
         cfg["alias_merge_model"] = _ask_choice(
@@ -659,6 +675,7 @@ def run_setup():
         ("世界書模板",       cfg["worldbook_template"]),
         ("主角重點擷取",     "、".join("/".join(g) for g in cfg["focus_characters"]) or "（無）"),
         ("追蹤變化",         "開啟" if cfg["track_changes"] else "關閉"),
+        ("限制資料量",       "開啟" if cfg["limit_character_data"] else "關閉"),
         ("別名合併",         "開啟" if cfg["alias_merge"] else "關閉"),
         ("次要角色門檻",      str(cfg["minor_role_threshold"])),
         ("世界書類型",       "全部" if not cfg["worldbook_type_whitelist"] else "、".join(cfg["worldbook_type_whitelist"])),
@@ -846,6 +863,61 @@ def run_init():
 
 
 # ============================================================
+#  試跑與重做
+# ============================================================
+
+def run_trial():
+    """用前幾段跑完角色卡流程。擷取結果與正式流程共用，角色卡另外存放。"""
+    print()
+    print(dim("  只擷取前幾段並做成角色卡，用來確認設定和效果，費用很低"))
+    print(dim("  擷取過的段落之後跑完整流程時會直接沿用；角色卡存在 data/trial/，不會混進正式結果"))
+    count = _ask_int("試跑幾段", 3, 1, 100)
+
+    from core.config import load_config
+    trial = Path(load_config(force_reload=True).get("trial_dir") or "data/trial")
+    run_steps(FLOW_FULL_CHAR, {
+        "test_chunks":     count,
+        "force_overwrite": True,
+        "role_output_dir": str(trial / "roles_json"),
+        "minor_role_dir":  str(trial / "roles_json_minor"),
+        "card_output_dir": str(trial / "cards"),
+        "draft_card_dir":  str(trial / "cards_draft"),
+    })
+    print(dim(f"  試跑的角色卡在 {trial / 'cards'}/"))
+    pause()
+
+
+def redo_characters():
+    """列出已整合的角色，只重新生成選中的角色卡。"""
+    from core.config import load_config
+    role_dir = Path(load_config(force_reload=True).get("role_output_dir") or "data/roles_json")
+    names = sorted(
+        f.stem for f in role_dir.glob("*.json") if f.name != "character_stats.json"
+    )
+    print()
+    if not names:
+        print(yellow("  還沒有角色資料，請先執行到步驟 03"))
+        pause()
+        return
+
+    for i, name in enumerate(names, 1):
+        print(f"    [{bold(str(i))}] {name}")
+    print()
+    print(yellow("  會覆蓋這些角色現有的卡片，想保留的話請先另存"))
+    raw = _ask_input("選擇編號，多個以空格分隔（Enter 取消）")
+    chosen = [
+        names[int(t) - 1] for t in raw.replace(",", " ").split()
+        if t.isdecimal() and 1 <= int(t) <= len(names)
+    ]
+    if chosen:
+        print(f"  即將重做：{'、'.join(chosen)}")
+        run_steps(["5"], {"only_characters": chosen})
+    else:
+        print(dim("  已取消"))
+    pause()
+
+
+# ============================================================
 #  消耗統計
 # ============================================================
 
@@ -910,6 +982,12 @@ def handle_main_menu(choice: str):
             if ans == "y":
                 run_steps(chosen)
         pause()
+
+    elif choice == "t":
+        run_trial()
+
+    elif choice == "r":
+        redo_characters()
 
     elif choice == "u":
         show_usage()

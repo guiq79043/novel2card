@@ -29,7 +29,7 @@ from core.config import (
 )
 from core.errors import StepError
 from core.file_utils import (
-    read_json, read_text, write_text, write_json,
+    chunk_number, read_json, read_text, write_text, write_json,
     list_files, ensure_dirs, text_fingerprint,
 )
 from core.progress import ProgressTracker
@@ -299,11 +299,16 @@ def run_extraction(*keys: str):
                 old.unlink()
 
     todo = [name for name in chunks if any(name in p for p in pending.values())]
+    test_chunks = int(get("test_chunks", 0) or 0)
+    if test_chunks > 0:
+        # 只縮小這次要處理的範圍，其他段落的進度和結果都不動
+        todo = [name for name in todo if chunk_number(name) <= test_chunks]
+        log.info(f"試跑：只處理前 {test_chunks} 段")
     labels = "＋".join(t.label for t in targets.values())
     log.section(
         f"{labels}資料擷取開始\n"
         f"  總計：{len(chunks)} 個 chunk\n"
-        f"  已完成：{len(chunks) - len(todo)} 個（跳過）\n"
+        f"  跳過：{len(chunks) - len(todo)} 個\n"
         f"  待處理：{len(todo)} 個"
     )
     if not todo:

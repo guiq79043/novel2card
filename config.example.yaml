@@ -134,6 +134,14 @@ track_changes: false
 #   只需要重跑步驟 04
 card_until_chunk: 0
 
+# 限制生成角色卡時送給模型的資料量（false = 全部送出）
+#   長篇主角的資料可能有十萬字，模型容易抓不到重點，費用也較高
+#   開啟後，超過 character_data_max_chars 時由程式挑選：去掉重複內容，
+#   再從故事前、中、後期平均挑選。只挑選不改寫，狀態變化一律完整保留（不計入上限）
+#   沒被選中的內容仍保留在 data/roles_json/
+limit_character_data: false
+character_data_max_chars: 30000
+
 
 # ===== 模板選擇 =====
 
@@ -313,6 +321,8 @@ minor_role_dir:      "data/roles_json_minor"
 card_output_dir:     "data/cards"
 draft_card_dir:      "data/cards_draft"
 worldbook_output_dir: "data/worldbook"
+# 試跑 [t] 的角色卡
+trial_dir:           "data/trial"
 # 換小說時，上一本的所有輸出會移到這裡
 archive_dir:         "data/archive"
 log_file:            "data/logs/system.log"

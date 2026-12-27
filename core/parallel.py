@@ -42,9 +42,19 @@ def run(
 
     log.info(f"同時處理 {workers} {unit}")
 
+    first_error: list[BaseException] = []
+
     def labelled(item: str):
         log.set_label(item)
-        return work(item)
+        try:
+            return work(item)
+        except http_client.Aborted:
+            raise
+        except BaseException as e:
+            # 立刻通知其他執行緒，不等主執行緒發現，避免多送請求
+            first_error.append(e)
+            http_client.abort_all()
+            raise
 
     try:
         with ThreadPoolExecutor(workers) as pool:
@@ -60,10 +70,12 @@ def run(
                     result = future.result()
                     if done:
                         done(futures[future], result)
-            except BaseException:
+            except BaseException as e:
                 log.warning("正在停止其他進行中的請求...")
                 pool.shutdown(wait=False, cancel_futures=True)
                 http_client.abort_all()
+                if isinstance(e, http_client.Aborted) and first_error:
+                    raise first_error[0] from None  # 回報真正的原因，而不是被連帶中止的
                 raise
     finally:
         http_client.reset_abort()  # 此時所有執行緒都已結束

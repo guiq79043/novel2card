@@ -15,6 +15,7 @@ EXAMPLE_NAME = "config.example.yaml"
 
 _config_cache: dict | None = None
 _config_path: str = "config.yaml"
+_overrides: dict = {}   # 只對本次執行有效的設定（試跑、重做指定角色），不寫回檔案
 
 
 def set_config_path(path: str):
@@ -49,8 +50,15 @@ def load_config(force_reload: bool = False) -> dict:
     if _config_cache is None or force_reload:
         ensure_config_file()
         with open(_config_path, "r", encoding="utf-8-sig") as f:
-            _config_cache = yaml.safe_load(f) or {}
+            _config_cache = {**(yaml.safe_load(f) or {}), **_overrides}
     return _config_cache
+
+
+def set_overrides(values: dict):
+    """暫時覆蓋 config.yaml 的設定，直到下次呼叫。"""
+    global _overrides, _config_cache
+    _overrides = dict(values)
+    _config_cache = None
 
 
 def get(key: str, default=None):

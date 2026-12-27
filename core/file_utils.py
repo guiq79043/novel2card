@@ -91,6 +91,13 @@ def append_to_json_list(path: str | Path, record: dict):
 
 # ---------- 檔名工具 ----------
 
+def chunk_number(name) -> int:
+    """「chunk_005」→ 5；沒有編號時回傳 0。"""
+    match = re.search(r"\d+", str(name or ""))
+    return int(match.group()) if match else 0
+
+
+
 def safe_filename(name: str, max_len: int = 100) -> str:
     """
     轉換為安全的檔案名稱：

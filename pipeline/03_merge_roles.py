@@ -19,7 +19,7 @@ from core.aliases import build_alias_map
 from core.config import focus_groups, get, load_config
 from core.errors import StepError
 from core.file_utils import (
-    read_json, write_json, list_files,
+    chunk_number, read_json, write_json, list_files,
     safe_filename, ensure_dirs,
 )
 from core.prompts import build_alias_messages
@@ -31,6 +31,15 @@ import core.usage as usage
 #  第一步：收集所有角色原始資料
 # ============================================================
 
+def response_files(directory: Path) -> list[Path]:
+    """列出各段的擷取結果；試跑時只取前幾段。"""
+    files = list_files(directory, "*.json")
+    test_chunks = int(get("test_chunks", 0) or 0)
+    if test_chunks > 0:
+        files = [f for f in files if chunk_number(f.stem) <= test_chunks]
+    return files
+
+
 def collect_all_characters(char_response_dir: Path) -> dict[str, list]:
     """
     讀取所有 chunk 的擷取結果，
@@ -39,11 +48,11 @@ def collect_all_characters(char_response_dir: Path) -> dict[str, list]:
     """
     raw: dict[str, list] = defaultdict(list)
 
-    response_files = list_files(char_response_dir, "*.json")
-    if not response_files:
+    files = response_files(char_response_dir)
+    if not files:
         return {}
 
-    for rf in log.progress(response_files, desc="讀取擷取結果", unit="個"):
+    for rf in log.progress(files, desc="讀取擷取結果", unit="個"):
         try:
             data = read_json(rf)
         except Exception as e:
@@ -82,7 +91,7 @@ def apply_focus(
     raw = merge_by_alias(raw, {name: g[0] for g in groups for name in g})
     mains = {g[0] for g in groups}
 
-    for rf in list_files(focus_dir, "*.json"):
+    for rf in response_files(focus_dir):
         data  = read_json(rf)
         chunk = data["chunk"]
         for char in data["characters"]:
@@ -237,7 +246,7 @@ def attach_changes(merged: dict[str, list], changes_dir: Path):
                     owners[name].add(canonical)
 
     count, unknown = 0, set()
-    for rf in list_files(changes_dir, "*.json"):
+    for rf in response_files(changes_dir):
         data  = read_json(rf)
         chunk = data["chunk"]
         for item in data["characters"]:
@@ -324,7 +333,7 @@ def main():
 
     # ── 第三步：次要角色篩選 ───────────────────────────────
     log.section("第三步：次要角色篩選")
-    chunk_count = len(list_files(char_response_dir, "*.json"))
+    chunk_count = len(response_files(char_response_dir))
     if threshold > 1 and chunk_count == 1:
         # 只有一個 chunk 時每個角色都只會出現一次，門檻沒有意義
         log.info("全文只有一個 chunk，不篩選次要角色")
