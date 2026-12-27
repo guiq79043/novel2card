@@ -15,7 +15,6 @@
 #   然後在 config.yaml 把對應的 *_template 設為 custom_1 / custom_2。
 
 import json
-
 import re
 
 from core.config import get
@@ -47,6 +46,7 @@ WORLDBOOK_CUSTOM_1 = """
 WRITING_RULES = """\
 - 不要用「頭也不抬」「抬眼」「頓了頓」「過了一會」來拖節奏
 - 不要形容聲音和語氣，例如「聲音很輕」「語氣平淡」，讓台詞自己表現
+- 台詞後面的動作只寫看得見的行為，不要解釋這句話的意思或心情
 - 不要用「輕輕」「微微」「彷彿」「一絲」
 - 不要寫「不急不緩」這種「不…不…」的句子，也不要寫「不是…而是…」
 - 敘述不要用破折號「——」"""
@@ -371,7 +371,7 @@ _CARD_RULES = """\
 - 身份、關係、能力、經歷只能用資料裡有的，不要編造
 - 資料依故事先後排列，前後不同時以後面的為準
 - 性格要從「具體片段」看出來，並把最有代表性的反應寫進 personality，少用空泛的形容詞
-- {{user}} 是新登場的陌生人，不是資料裡的任何角色。不要設定 {{user}} 的身份、外貌、傷勢，也不要寫 {{user}} 的動作
+- {{user}} 是新登場的陌生人，不是資料裡的任何角色。不要設定 {{user}} 的身份、外貌、傷勢，不要寫 {{user}} 的動作，也不要用角色對別人的專屬稱呼叫他
 - 不要提到「小說」「原文」「資料」，沒有的資訊直接略過，不要寫「未描述」"""
 
 # 有「狀態變化」資料時才附上
@@ -430,7 +430,7 @@ _GREETING_RULES = """\
 - 不要用天氣或風景開頭
 - 場景和動作直接敘述，台詞用「」
 - 只寫 {{char}} 的言行，不要替 {{user}} 說話或行動
-- 結尾要讓 {{user}} 有話可接"""
+- 結尾停在動作或台詞，讓 {{user}} 有話可接，不要感慨或總結"""
 
 
 _EXAMPLE_RULES = """\
@@ -456,7 +456,50 @@ _SPARSE_SUMMARY = 1200
 
 def _greeting_length() -> str:
     length = _GREETING_LENGTH.get(get("card_template", "default"))
-    return f"- 長度 {length}，寫出角色此刻在意什麼、為什麼在這裡\n" if length else ""
+    return f"- 長度 {length}，用行動和台詞表現角色此刻在意什麼\n" if length else ""
+
+
+# 草稿模式：附在開場白的要求後面，由 core/polish.py 取出定稿。
+# 以整則開場白為單位；再切細會變成好幾個不相干的小場景。
+_DRAFT_FORMAT = """\
+先寫草稿，再分析，最後寫定稿。草稿和分析要放在 <!-- --> 裡，定稿不要。
+
+範例：
+<!-- 草稿：她不是生氣，而是失望——他又遲到了。「坐吧。」她的聲音很輕。 -->
+<!-- 分析之：「不是生氣，而是失望」是禁用句式，也在解釋心情，刪掉，改寫看得見的東西。破折號刪掉。「聲音很輕」形容聲音，刪掉。 -->
+桌上的麵已經涼了。她把筷子推到他面前。「坐吧。」
+
+- 整則開場白一起處理，只寫一份草稿、一份分析、一份定稿
+- 分析時要引用草稿裡違反規則、或最像套話的地方，說明怎麼改
+- 定稿不能只刪不補，刪掉套話後補上具體的內容
+
+輸出格式：
+<!-- 草稿：整則開場白的草稿 -->
+<!-- 分析之：… -->
+整則開場白的定稿{length}"""
+
+
+def _draft_format() -> str:
+    length = _GREETING_LENGTH.get(get("card_template", "default"))
+    return _DRAFT_FORMAT.replace("{length}", f"（{length}）" if length else "")
+
+
+def build_polish_messages(texts: list[str], issues: list) -> list[dict]:
+    """issues：core.polish.Issue 的清單。模型只需要回傳改寫後的句子。"""
+    listing = "\n".join(
+        f"{i}. {issue.sentence}\n   問題：{'；'.join(issue.reasons)}" for i, issue in enumerate(issues, 1)
+    )
+    user = (
+        "<文章>\n" + "\n\n---\n\n".join(texts) + "\n</文章>\n\n"
+        f"下面這些句子需要改寫：\n\n{listing}\n\n"
+        "規則：\n"
+        "- 只改有問題的寫法，意思不變，要能和前後文接上\n"
+        "- 可以直接刪掉有問題的部分，不要換成另一種套話\n"
+        "- 台詞的「」、{{user}}、{{char}} 要保留\n"
+        f"{language_rule(''.join(texts))}\n\n"
+        "一行寫一句，只輸出編號和改寫後的句子，例如：\n1. 改寫後的句子"
+    )
+    return _messages(_system("你負責修改文章裡的句子。"), user)
 
 
 def build_card_messages(
@@ -488,18 +531,24 @@ def build_greeting_messages(card: dict, style: str, existing: list[str]) -> list
     依已完成的角色卡再寫一則開場白。
     每則單獨請求、直接輸出純文字，避免要求模型一次在 JSON 裡寫好幾篇長文。
     """
+    output = _draft_format() if get("draft_review", False) else "只輸出開場白本身，不要加標題或說明。"
+    others = "請為 {{char}} 寫一則開場白。\n\n"
+    if existing:
+        others = (
+            "<已有的開場白>\n" + "\n\n---\n\n".join(existing) + "\n</已有的開場白>\n\n"
+            "請為 {{char}} 再寫一則開場白。"
+            "地點、正在做的事、開頭和結尾的寫法都要和已有的不同。\n\n"
+        )
     user = (
         f"<角色卡>\n名稱：{card['name']}\n\n{card['description']}\n\n"
         f"{card['personality']}\n\n對話範例：\n{card['mes_example']}\n</角色卡>\n\n"
-        "<已有的開場白>\n" + "\n\n---\n\n".join(existing) + "\n</已有的開場白>\n\n"
-        "請為 {{char}} 再寫一則開場白。"
-        "地點、正在做的事、開頭和結尾的寫法都要和已有的不同。\n\n"
+        f"{others}"
         f"- 風格：{style}\n{_greeting_length()}{_GREETING_RULES}\n"
         f"{WRITING_RULES.strip()}\n"
         "- 用 {{char}} 代表角色，用 {{user}} 代表使用者\n"
-        "- {{user}} 是新登場的陌生人，不是故事裡的任何角色。不要設定 {{user}} 的身份、外貌、傷勢\n"
-        f"{language_rule(card['description'] + card['first_mes'])}\n\n"
-        "只輸出開場白本身，不要加標題或說明。"
+        "- {{user}} 是新登場的陌生人，不是故事裡的任何角色。不要設定 {{user}} 的身份、外貌、傷勢，也不要用角色對別人的專屬稱呼叫他\n"
+        f"{language_rule(card['description'] + card['personality'])}\n\n"
+        f"{output}"
     )
     return _messages(_system("你負責為角色扮演撰寫開場白。"), user)
 

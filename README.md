@@ -208,6 +208,16 @@ greeting_styles: ["scene", "conflict", "雨夜重逢，角色渾身是傷"]
 開場白和對話範例的禁用寫法（破折號、「不急不緩」這類句式等）寫在
 `core/prompts.py` 最上方的 `WRITING_RULES`，可以自行增減。建議只留幾條最在意的。
 
+提示詞壓不住的套話，可以再開這兩個功能（預設關閉，可以同時開）：
+
+``` yaml
+draft_review: true   # 開場白先寫草稿、分析套話、再寫定稿
+polish_cards: true   # 程式找出套話，只讓模型改寫那幾句
+```
+
+`draft_review` 會讓生成角色卡的輸出 token 約多八成；`polish_cards` 每個角色最多多一次小請求。
+要找哪些套話寫在 `core/polish.py` 的 `_TICS`。
+
 ------------------------------------------------------------------------
 
 ## 短篇 / 超大上下文模型
@@ -377,6 +387,7 @@ worldbook_type_whitelist: ["rule", "item"]
     ├── core/
     │   ├── api_client.py     API 呼叫、think 處理、JSON 修復
     │   ├── language.py       繁簡判斷，避免輸出混用兩種字形
+    │   ├── polish.py         草稿模式與口癖修補
     │   ├── prompts.py        所有 prompt 模板（自訂模板在這裡填）
     │   └── ...
     └── pipeline/
