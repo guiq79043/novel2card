@@ -7,20 +7,27 @@
 # 成功 → data/cards/{角色名}.json
 # 失敗 → data/cards_draft/{角色名}.json（草稿卡，保留原始資料供手動補完）
 
+import json
+import re
 import time
 from pathlib import Path
 
-from core.config import get, load_config
+from core.config import get, load_config, max_tokens_for, require_settings
+from core.errors import StepError
 from core.file_utils import (
     read_json, write_json, list_files,
-    safe_filename, ensure_dirs,
+    chunk_number, safe_filename, ensure_dirs,
 )
 from core.api_client import (
     make_analyze_client, call_api,
     parse_json_response,
 )
-from core.prompts import get_card_prompt
+from core.prompts import (
+    CHARACTER_FIELDS, CHARACTER_LIST_FIELDS, build_card_messages, build_greeting_messages, greeting_styles,
+)
 import core.logger as log
+import core.parallel as parallel
+import core.usage as usage
 
 
 # ============================================================
@@ -53,7 +60,13 @@ def build_chara_card_v3(data: dict, novel_title: str, creator: str) -> dict:
             "first_mes":   _safe_str(data.get("first_mes",   "")),
 
             # 對話範例（傳統格式）
-            "mes_example": _safe_str(data.get("mes_example", "")),
+            "mes_example": normalize_examples(
+                _safe_str(data.get("mes_example", "")), _safe_str(data.get("name", ""))
+            ),
+
+            # 規範要求的陣列欄位
+            "alternate_greetings":  [],
+            "group_only_greetings": [],
 
             # 補充欄位
             "creator_notes":             _safe_str(data.get("creator_notes",             "由 novel2card 自動生成")),
@@ -71,10 +84,43 @@ def build_chara_card_v3(data: dict, novel_title: str, creator: str) -> dict:
     }
 
 
+def normalize_examples(text: str, name: str) -> str:
+    """
+    整理對話範例的格式：說話者統一成 {{user}}: / {{char}}:，每段以獨立一行的 <START> 開頭。
+    SillyTavern 靠 <START> 分段，模型漏寫或寫成全形冒號時在這裡補正。
+    """
+    text = re.sub(r"[ \t]*<start>\s*", "\n<START>\n", text, flags=re.IGNORECASE).strip()
+    speaker = r"\{\{char\}\}" + (f"|{re.escape(name)}" if name else "")
+    text = re.sub(rf"^[ \t]*(?:{speaker})[ \t]*[：:][ \t]*", "{{char}}: ", text, flags=re.MULTILINE)
+    text = re.sub(r"^[ \t]*\{\{user\}\}[ \t]*[：:][ \t]*", "{{user}}: ", text, flags=re.MULTILINE)
+    text = re.sub(r"\n{2,}<START>", "\n<START>", text)
+    if "{{char}}: " in text and not text.startswith("<START>"):
+        text = "<START>\n" + text
+    return text
+
+
 def _safe_str(val) -> str:
     if val is None:
         return ""
+    if isinstance(val, list):  # 要求條列時，模型有時會回傳陣列
+        return "\n".join(str(v) for v in val)
     return str(val)
+
+
+def _entry_lines(entry: dict) -> list[str]:
+    """將一筆擷取資料轉成「標籤：內容」的文字行，略過空欄位。"""
+    lines = []
+    aliases = entry.get("aliases") or []
+    if aliases:
+        lines.append(f"別名：{'、'.join(aliases)}")
+    for key, label in CHARACTER_FIELDS.items():
+        value = entry.get(key)
+        if not value:
+            continue
+        if isinstance(value, list):
+            value = "".join(f"\n  - {v}" for v in value)
+        lines.append(f"{label}：{value}")
+    return lines
 
 
 # ============================================================
@@ -87,27 +133,17 @@ def build_draft_card(character_name: str, entries: list, novel_title: str) -> di
     格式符合 chara_card_v3，內容欄位保留原始擷取資料，
     讓使用者手動補完後可直接導入 SillyTavern。
     """
-    field_labels = {
-        "appearance":    "外貌",
-        "personality":   "性格",
-        "speech_pattern":"說話方式",
-        "background":    "背景",
-    }
-
     raw_parts = []
     for i, entry in enumerate(entries, 1):
         if not isinstance(entry, dict):
             continue
-        lines = [f"【資料來源 {i}：{entry.get('來源', '未知')}】"]
-        for key, label in field_labels.items():
-            val = entry.get(key, "")
-            if val:
-                lines.append(f"{label}：{val}")
-        aliases = entry.get("aliases", [])
-        if aliases:
-            lines.append(f"別名：{'、'.join(aliases)}")
+        lines = [f"【資料來源 {i}：{entry.get('來源', '未知')}】", *_entry_lines(entry)]
         if len(lines) > 1:
             raw_parts.append("\n".join(lines))
+
+    timeline = change_lines(entries)
+    if timeline:
+        raw_parts.append("【狀態變化】\n" + "\n".join(timeline))
 
     raw_description = "\n\n".join(raw_parts) if raw_parts else "（無原始資料）"
 
@@ -123,6 +159,8 @@ def build_draft_card(character_name: str, entries: list, novel_title: str) -> di
             "scenario":    "[草稿 - 請補完情境設定]",
             "first_mes":   "[草稿 - 請補完開場白]",
             "mes_example": "<START>\n{{user}}: [草稿 - 請補完]\n{{char}}: [草稿 - 請補完]",
+            "alternate_greetings":       [],
+            "group_only_greetings":      [],
             "creator_notes":             "此為草稿卡，由 novel2card 在生成失敗時自動建立",
             "system_prompt":             "",
             "post_history_instructions": "",
@@ -140,32 +178,113 @@ def build_draft_card(character_name: str, entries: list, novel_title: str) -> di
 
 def build_character_summary(entries: list, character_name: str) -> str:
     """將多筆角色擷取記錄整合成結構化文字，送給模型生成角色卡。"""
-    field_labels = {
-        "appearance":    "外貌特徵",
-        "personality":   "性格描述",
-        "speech_pattern":"說話方式",
-        "background":    "背景資訊",
-    }
-
     parts = []
     for i, entry in enumerate(entries, 1):
         if not isinstance(entry, dict):
             continue
-        lines = [f"=== 資料來源 {i}（{entry.get('來源', '未知')}）==="]
-        for key, label in field_labels.items():
-            val = entry.get(key, "")
-            if val:
-                lines.append(f"{label}：{val}")
-        aliases = entry.get("aliases", [])
-        if aliases:
-            lines.append(f"別名／稱呼：{'、'.join(aliases)}")
+        lines = [f"=== 段落 {i} ===", *_entry_lines(entry)]
         if len(lines) > 1:
             parts.append("\n".join(lines))
+
+    timeline = change_lines(entries)
+    if timeline:
+        parts.append("=== 狀態變化（由先到後，最後的是現在） ===\n" + "\n".join(timeline))
 
     if not parts:
         return f"角色名稱：{character_name}\n（無詳細資料）"
 
     return f"角色名稱：{character_name}\n\n" + "\n\n".join(parts)
+
+
+def change_lines(entries: list) -> list[str]:
+    """將各段落的狀態變化依故事順序排成一條時間線。"""
+    return [
+        f"- 段落 {i}：{change}"
+        for i, entry in enumerate(entries, 1) if isinstance(entry, dict)
+        for change in entry.get("changes") or []
+    ]
+
+
+def entries_until(entries: list, last_chunk: int) -> list:
+    """只保留第 last_chunk 段（含）以前的資料，0 = 全部。手動加入、沒有來源的條目一律保留。"""
+    if last_chunk <= 0:
+        return entries
+
+    return [
+        e for e in entries
+        if not isinstance(e, dict) or chunk_number(e.get("來源")) <= last_chunk
+    ]
+
+
+# ============================================================
+#  資料量控制（limit_character_data）
+# ============================================================
+
+# 各欄位分到的篇幅比例。片段和台詞最能看出個性，分到最多
+_FIELD_WEIGHTS = {"moments": 3, "quotes": 2}
+
+
+def _spread(texts: list[str], budget: int) -> set[int]:
+    """在篇幅內平均挑選前、中、後期的項目，回傳選中的位置。一定包含最後一項。"""
+    last = len(texts) - 1
+    for count in range(len(texts), 1, -1):
+        picked = {round(i * last / (count - 1)) for i in range(count)}
+        if sum(len(texts[i]) for i in picked) <= budget:
+            return picked
+    return {last}
+
+
+def limit_entries(entries: list, max_chars: int) -> list:
+    """
+    資料太長時，由程式挑選要送給模型的內容。
+
+    只挑選、不改寫：留下的都是擷取時的原句。先去掉完全重複的內容，
+    仍然太長的欄位再從故事前、中、後期平均挑選。狀態變化一律完整保留。
+    """
+    # 每個欄位的所有內容：{欄位: [(第幾筆, 內容)]}。重複的只留最後一次，因為後面的狀態較新
+    fields: dict[str, list[tuple[int, str]]] = {}
+    for field in ("aliases", *CHARACTER_FIELDS):
+        latest: dict[str, int] = {}
+        for index, entry in enumerate(entries):
+            value = entry.get(field) if isinstance(entry, dict) else None
+            for text in value if isinstance(value, list) else [value]:
+                if text:
+                    latest.pop(str(text), None)
+                    latest[str(text)] = index
+        fields[field] = [(index, text) for text, index in latest.items()]
+
+    # 篇幅夠用的欄位全部保留，把沒用完的額度讓給其他欄位
+    sizes = {f: sum(len(t) for _, t in items) for f, items in fields.items()}
+    budget = max_chars - sizes.pop("aliases")
+    while sizes:
+        weight = sum(_FIELD_WEIGHTS.get(f, 1) for f in sizes)
+        share  = {f: max(0, budget) * _FIELD_WEIGHTS.get(f, 1) // weight for f in sizes}
+        fits   = [f for f in sizes if sizes[f] <= share[f]]
+        if not fits:
+            for field in sizes:
+                items = fields[field]
+                picked = _spread([t for _, t in items], share[field])
+                fields[field] = [item for i, item in enumerate(items) if i in picked]
+            break
+        for field in fits:
+            budget -= sizes.pop(field)
+
+    keep = {(field, index, text) for field, items in fields.items() for index, text in items}
+    limited = []
+    for index, entry in enumerate(entries):
+        if not isinstance(entry, dict):
+            limited.append(entry)
+            continue
+        entry = dict(entry)
+        for field in fields:
+            value = entry.get(field)
+            if field == "aliases" or field in CHARACTER_LIST_FIELDS:
+                values = value if isinstance(value, list) else [value]
+                entry[field] = [v for v in values if (field, index, str(v)) in keep]
+            elif (field, index, str(value)) not in keep:
+                entry[field] = ""
+        limited.append(entry)
+    return limited
 
 
 # ============================================================
@@ -213,39 +332,35 @@ def process_single_character(
     對單一角色執行角色卡生成。
     成功回傳 chara_card_v3 dict，失敗回傳 None。
     """
-    summary     = build_character_summary(entries, character_name)
-    card_prompt = get_card_prompt()
+    summary = build_character_summary(entries, character_name)
+    max_chars = int(get("character_data_max_chars", 30000) or 0)
+    if get("limit_character_data", False) and 0 < max_chars < len(summary):
+        original = len(summary)
+        entries = limit_entries(entries, max_chars)
+        summary = build_character_summary(entries, character_name)
+        log.info(f"{character_name}：資料 {original:,} 字，挑選後 {len(summary):,} 字")
 
-    messages = [
-        {
-            "role": "system",
-            "content": (
-                "你是一位專業的 SillyTavern 角色卡製作 AI，"
-                "擅長將小說角色資料轉化為生動且一致的角色卡。"
-                "請只回傳 JSON 格式的結果，不要包含任何額外說明或 markdown 標記。"
-            ),
-        },
-        {
-            "role": "user",
-            "content": card_prompt + summary,
-        },
-    ]
-
+    source = json.dumps(entries, ensure_ascii=False)
     raw_content = call_api(
         client=client,
         model=pro_model,
-        messages=messages,
+        messages=build_card_messages(
+            character_name, summary, bool(change_lines(entries)), source
+        ),
         temperature=0.5,
-        max_tokens=4096,
-        timeout=300,
+        max_tokens=max_tokens_for("analyze"),
         thinking_mode=thinking_mode,
+        source=source,
     )
 
     if raw_content is None:
         log.error(f"{character_name}：API 呼叫失敗")
         return None
 
-    parsed = parse_json_response(raw_content, client, pro_model)
+    parsed = parse_json_response(
+        raw_content, client, pro_model,
+        accept=lambda d: isinstance(d, dict) and "description" in d,
+    )
     if parsed is None:
         log.error(f"{character_name}：JSON 解析徹底失敗")
         return None
@@ -253,13 +368,43 @@ def process_single_character(
     if not validate_and_patch(parsed, character_name):
         return None
 
-    return build_chara_card_v3(parsed, novel_title, creator)
+    card = build_chara_card_v3(parsed, novel_title, creator)
+    with usage.step("替代開場白"):
+        card["data"]["alternate_greetings"] = generate_alternate_greetings(
+            card["data"], client, pro_model, thinking_mode
+        )
+    return card
+
+
+def generate_alternate_greetings(
+    card_data: dict, client, pro_model: str, thinking_mode,
+) -> list[str]:
+    """依 greeting_styles 第二項起的風格各寫一則。失敗的略過，不影響角色卡本身。"""
+    greetings = []
+    for style in greeting_styles()[1:]:
+        text = call_api(
+            client=client,
+            model=pro_model,
+            messages=build_greeting_messages(
+                card_data, style, [card_data["first_mes"], *greetings]
+            ),
+            temperature=0.8,
+            max_tokens=max_tokens_for("analyze"),
+            thinking_mode=thinking_mode,
+            source=card_data["description"] + card_data["first_mes"],
+        )
+        if text:
+            greetings.append(text)
+        else:
+            log.warning(f"{card_data['name']}：替代開場白生成失敗，已略過（{style}）")
+    return greetings
 
 
 # ============================================================
 #  主流程
 # ============================================================
 
+@usage.step("角色卡生成")
 def main():
     load_config()
 
@@ -274,17 +419,11 @@ def main():
     novel_title     = get("novel_title",   "未命名小說")
     creator         = get("card_creator",  "novel2card")
     force_overwrite = get("force_overwrite", False)
+    last_chunk      = int(get("card_until_chunk", 0) or 0)
     thinking_mode   = get("analyze_thinking_mode", "auto")
-    if thinking_mode in ("false", False):
-        thinking_mode = False
 
     # 驗證必要設定
-    if not get("pro_api_key"):
-        log.error("找不到 pro_api_key，請在 config.yaml 中設定")
-        return
-    if not pro_model:
-        log.error("找不到 pro_model，請在 config.yaml 中設定")
-        return
+    require_settings("pro_api_key", "pro_api_base", "pro_model")
 
     client = make_analyze_client()
 
@@ -295,19 +434,32 @@ def main():
     ]
 
     if not role_files:
-        log.error(f"在 {role_dir} 中找不到角色 JSON 檔案，請先執行步驟 03")
-        return
+        raise StepError(f"在 {role_dir} 中找不到角色 JSON 檔案，請先執行步驟 03")
 
     log.section(f"角色卡生成開始｜共 {len(role_files)} 個角色")
+    if last_chunk > 0:
+        log.info(f"只使用第 {last_chunk} 段以前的資料，檔名會加上「_第{last_chunk}段」")
+
+    sleep_interval = float(get("api_sleep_interval", 2))
 
     success_count = 0
     skip_count    = 0
     draft_count   = 0
     error_count   = 0
 
-    for role_file in log.progress(role_files, desc="生成角色卡", unit="個"):
+    # 重做指定角色時，只處理這些人，而且一律重新生成
+    only = get("only_characters") or []
+    if only:
+        role_files = [f for f in role_files if f.stem in only]
+        force_overwrite = True
+
+    # 先挑出需要生成的角色：{角色名: (資料, 角色卡路徑, 草稿路徑)}
+    jobs: dict[str, tuple[list, Path, Path]] = {}
+    for role_file in role_files:
         character_name = role_file.stem
         safe_name      = safe_filename(character_name)
+        if last_chunk > 0:  # 不同時間點的卡片可以並存
+            safe_name += f"_第{last_chunk}段"
         card_path      = card_dir  / f"{safe_name}.json"
         draft_path     = draft_dir / f"{safe_name}.json"
 
@@ -330,9 +482,17 @@ def main():
             error_count += 1
             continue
 
-        log.info(f"處理：{character_name}（{len(entries)} 筆來源資料）")
+        entries = entries_until(entries, last_chunk)
+        if not entries:
+            log.info(f"{character_name}：第 {last_chunk} 段以前尚未出場，跳過")
+            skip_count += 1
+            continue
 
-        # 生成角色卡
+        jobs[character_name] = (entries, card_path, draft_path)
+
+    def generate(character_name: str) -> dict | None:
+        entries = jobs[character_name][0]
+        log.info(f"處理：{character_name}（{len(entries)} 筆來源資料）")
         card = process_single_character(
             character_name=character_name,
             entries=entries,
@@ -342,9 +502,17 @@ def main():
             creator=creator,
             thinking_mode=thinking_mode,
         )
+        time.sleep(sleep_interval)
+        return card
 
+    def save(character_name: str, card: dict | None):
+        nonlocal success_count, draft_count
+        entries, card_path, draft_path = jobs[character_name]
         if card is not None:
+            if last_chunk > 0:
+                card["data"]["character_version"] = f"第{last_chunk}段"
             write_json(card_path, card)
+            draft_path.unlink(missing_ok=True)  # 先前失敗留下的草稿已不需要
             log.success(f"✓ {card['data']['name']} → {card_path.name}")
             success_count += 1
         else:
@@ -353,13 +521,13 @@ def main():
             log.warning(f"✗ {character_name} → 草稿卡已儲存至 {draft_path.name}")
             draft_count += 1
 
-        time.sleep(2)
+    parallel.run(list(jobs), generate, save, desc="生成角色卡")
 
     # 統計
     log.section("角色卡生成完成")
     log.success(f"成功：{success_count} 張")
     if skip_count:
-        log.info(f"跳過：{skip_count} 個（已存在）")
+        log.info(f"跳過：{skip_count} 個（已存在或尚未出場）")
     if draft_count:
         log.warning(
             f"草稿：{draft_count} 張\n"
@@ -367,6 +535,8 @@ def main():
         )
     if error_count:
         log.error(f"錯誤：{error_count} 個（請查看日誌）")
+    if (draft_count or error_count) and not (success_count or skip_count):
+        raise StepError("沒有任何角色卡生成成功")
 
 
 if __name__ == "__main__":

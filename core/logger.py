@@ -1,8 +1,9 @@
 # core/logger.py
 # 統一日誌系統，相容 tqdm 進度條輸出
 
+import contextvars
+import threading
 import time
-import os
 from pathlib import Path
 from tqdm import tqdm as _tqdm
 
@@ -18,9 +19,19 @@ def _ensure_log_dir():
     Path(log_file).parent.mkdir(parents=True, exist_ok=True)
 
 
+_log_lock = threading.Lock()
+
+# 併發時標示訊息屬於哪個工作
+_label = contextvars.ContextVar("log_label", default="")
+
+
+def set_label(label: str):
+    _label.set(f"[{label}] ")
+
+
 def _write_log(msg: str):
     _ensure_log_dir()
-    with open(_get_log_file(), "a", encoding="utf-8") as f:
+    with _log_lock, open(_get_log_file(), "a", encoding="utf-8") as f:
         f.write(msg + "\n")
 
 
@@ -32,28 +43,28 @@ def _timestamp() -> str:
 
 def info(msg: str):
     """一般資訊，印到 console（tqdm 安全）並寫入 log"""
-    line = f"[{_timestamp()}] ℹ️  {msg}"
+    line = f"[{_timestamp()}] ℹ️  {_label.get()}{msg}"
     _tqdm.write(line)
     _write_log(line)
 
 
 def success(msg: str):
     """成功訊息"""
-    line = f"[{_timestamp()}] ✅ {msg}"
+    line = f"[{_timestamp()}] ✅ {_label.get()}{msg}"
     _tqdm.write(line)
     _write_log(line)
 
 
 def warning(msg: str):
     """警告（不中斷流程）"""
-    line = f"[{_timestamp()}] ⚠️  {msg}"
+    line = f"[{_timestamp()}] ⚠️  {_label.get()}{msg}"
     _tqdm.write(line)
     _write_log(line)
 
 
 def error(msg: str):
     """錯誤（不中斷流程，由呼叫端決定是否繼續）"""
-    line = f"[{_timestamp()}] ❌ {msg}"
+    line = f"[{_timestamp()}] ❌ {_label.get()}{msg}"
     _tqdm.write(line)
     _write_log(line)
 
@@ -62,7 +73,7 @@ def debug(msg: str):
     """除錯資訊，只在 config debug_mode: true 時顯示"""
     from core.config import get
     if get("debug_mode", False):
-        line = f"[{_timestamp()}] 🔍 {msg}"
+        line = f"[{_timestamp()}] 🔍 {_label.get()}{msg}"
         _tqdm.write(line)
         _write_log(line)
 

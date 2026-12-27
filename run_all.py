@@ -48,7 +48,7 @@ MAIN_MENU = [
      "full_char"),
 
     ("b", "完整流程（角色卡 + 世界書）",
-     "01 → 02a → 02b → 03 → 04 → 05 全部執行",
+     "01 → 擷取角色與世界書 → 03 → 04 → 05 全部執行",
      "full_all"),
 
     ("c", "單獨執行世界書流程",
@@ -58,6 +58,18 @@ MAIN_MENU = [
     ("d", "分步執行",
      "手動選擇要執行哪些步驟",
      "step_select"),
+
+    ("t", "試跑",
+     "只用前幾段快速看看角色卡的效果，不影響正式結果",
+     "trial"),
+
+    ("r", "重做指定角色",
+     "只重新生成選中的角色卡，適合比較不同設定",
+     "redo"),
+
+    ("u", "消耗統計",
+     "查看目前這本小說用了多少 token",
+     "usage"),
 
     ("s", "從零開始設定",
      "逐步引導填寫 config.yaml 的所有主要設定",
@@ -95,12 +107,23 @@ STEPS = [
     ("6", "05 生成世界書",
      "使用高性能模型生成 SillyTavern lorebook",
      "pipeline.05_create_worldbook"),
+
+    ("7", "02 合併擷取（角色 + 世界書）",
+     "讀一次全文同時擷取兩者，可取代 02a 和 02b",
+     "pipeline.02_extract_combined"),
 ]
 
 # 預設流程組合
 FLOW_FULL_CHAR    = ["1", "2", "4", "5"]
-FLOW_FULL_ALL     = ["1", "2", "3", "4", "5", "6"]
 FLOW_WORLDBOOK    = ["3", "6"]
+
+
+def flow_full_all() -> list[str]:
+    """完整流程（角色卡 + 世界書），擷取方式依 extract_mode 決定。"""
+    from core.config import load_config
+    mode = load_config(force_reload=True).get("extract_mode")
+    extract = ["2", "3"] if mode == "separate" else ["7"]
+    return ["1", *extract, "4", "5", "6"]
 
 
 # ============================================================
@@ -217,10 +240,11 @@ def print_flow_preview(step_keys: list[str]):
 #  模組執行
 # ============================================================
 
-def run_step(step_key: str) -> bool:
+def run_step(step_key: str, overrides: dict | None = None) -> bool:
     """
     執行單一步驟。
     動態 import 對應模組並呼叫 main()。
+    overrides 是只對這次執行有效的設定，不會寫回 config.yaml。
     回傳 True 代表成功。
     """
     step_map = {s[0]: (s[1], s[3]) for s in STEPS}
@@ -234,6 +258,8 @@ def run_step(step_key: str) -> bool:
     print(bold(f"  執行：{name}"))
     print(bold(f"{'─'*54}"))
 
+    # 這個類別要在下面清除模組快取後才能載入，否則會和步驟拋出的不是同一個
+    StepError = ()
     try:
         # 每次執行前強制清除 config 快取，確保讀到最新的 config.yaml
         # 不清除的話，同一個 Python 進程內修改 config.yaml 不會生效
@@ -245,6 +271,10 @@ def run_step(step_key: str) -> bool:
             if _mod_name.startswith("core.") or _mod_name.startswith("pipeline."):
                 del _sys.modules[_mod_name]
 
+        from core.errors import StepError
+        from core.config import set_overrides
+        set_overrides(overrides or {})
+
         # 處理模組名稱含數字前綴的情況（如 pipeline.01_split_novel）
         mod = importlib.import_module(module_path)
         mod.main()
@@ -255,6 +285,10 @@ def run_step(step_key: str) -> bool:
         print()
         print(yellow(f"  ⚠️  {name} 被使用者中斷"))
         return False
+    except StepError as e:
+        print()
+        print(red(f"  ❌ {name} 未完成：{e}"))
+        return False
     except Exception as e:
         print()
         print(red(f"  ❌ {name} 執行失敗：{e}"))
@@ -263,7 +297,7 @@ def run_step(step_key: str) -> bool:
         return False
 
 
-def run_steps(step_keys: list[str]):
+def run_steps(step_keys: list[str], overrides: dict | None = None):
     """依序執行多個步驟，任一步驟失敗時詢問是否繼續。"""
     total   = len(step_keys)
     success = 0
@@ -273,7 +307,7 @@ def run_steps(step_keys: list[str]):
         step_name = {s[0]: s[1] for s in STEPS}.get(key, key)
         print(dim(f"\n  步驟 {i}/{total}"))
 
-        ok = run_step(key)
+        ok = run_step(key, overrides)
         if ok:
             success += 1
         else:
@@ -284,7 +318,7 @@ def run_steps(step_keys: list[str]):
                     yellow(f"  步驟失敗，是否繼續執行剩餘步驟？[y/n]："),
                     ["y", "n"],
                 )
-                if ans == "n":
+                if ans != "y":
                     print(yellow("  已中止流程"))
                     break
 
@@ -316,6 +350,14 @@ _CARD_TEMPLATE_DESC = {
     "concise":  "精簡風格，適合快速生成次要角色",
     "custom_1": "自定義模板 1（在 core/prompts.py 填入）",
     "custom_2": "自定義模板 2（在 core/prompts.py 填入）",
+}
+_GREETING_STYLE_DESC = {
+    "scene":     "場景敘事",
+    "dialogue":  "對話為主",
+    "daily":     "輕鬆日常",
+    "conflict":  "緊張衝突",
+    "warm":      "溫柔細膩",
+    "monologue": "第一人稱獨白",
 }
 _WORLDBOOK_TEMPLATE_DESC = {
     "narrative":     "敘事風格，帶有文學性，融入小說氛圍（推薦）",
@@ -421,14 +463,21 @@ def _ask_multiselect(prompt: str, options: dict, default: list) -> list:
     return [k for k in keys if k in selected]
 
 
+# 舊版 config.yaml 中已無作用的欄位，重新設定時移除
+_LEGACY_KEYS = ("worldbook_name", "thinking_budget", "worldbook_raw_dir", "output_language")
+
+
 def run_setup():
     """從零開始引導設定 config.yaml 的所有主要選項"""
     import yaml
+    from core.config import ensure_config_file
 
     config_path = Path("config.yaml")
-    if not config_path.exists():
+    try:
+        ensure_config_file()
+    except FileNotFoundError as e:
         print()
-        print(red("  找不到 config.yaml，請確認檔案存在"))
+        print(red(f"  {e}"))
         pause()
         return
 
@@ -471,9 +520,9 @@ def run_setup():
     # ── [4/8] 分段設定 ─────────────────────────────────────
     print()
     print(cyan("  [4/8] 分段設定"))
-    print(dim("  建議設為模型上下文上限減 1000~2000"))
+    print(dim("  一次讀太多，模型容易漏掉中段內容；除非模型很強，否則建議維持 30000 左右"))
     print(dim("  短篇整本一次處理：設 200000 以上，再搭配 single 擷取模板"))
-    cfg["max_chunk_chars"] = _ask_int("每段最大字元數", 32767, 1000, 2000000)
+    cfg["max_chunk_chars"] = _ask_int("每段最大字元數", 30000, 1000, 2000000)
 
     # ── [5/8] 模板選擇 ─────────────────────────────────────
     print()
@@ -486,11 +535,27 @@ def run_setup():
         default="standard",
     )
     print()
+    cfg["extract_mode"] = _ask_choice(
+        "同時製作角色卡和世界書時的擷取方式（只做其中一種時不受影響）：",
+        {
+            "combined": "讀一次全文同時擷取，較省錢（推薦）",
+            "separate": "分兩次各自擷取，較貴但更專注，長篇求細節時使用",
+        },
+        default="combined",
+    )
+    print()
     cfg["card_template"] = _ask_choice(
         "角色卡生成模板（控制角色卡的風格）：",
         _CARD_TEMPLATE_DESC,
         default="default",
     )
+    print()
+    print(dim("  第一種是主要開場白，其餘會成為可滑動切換的替代開場白；每多一種，每個角色多一次請求"))
+    cfg["greeting_styles"] = _ask_multiselect(
+        "開場白風格（可選多種）：",
+        _GREETING_STYLE_DESC,
+        default=["scene"],
+    ) or ["scene"]
     print()
     cfg["worldbook_template"] = _ask_choice(
         "世界書生成模板（控制世界書條目的寫作風格）：",
@@ -501,6 +566,23 @@ def run_setup():
     # ── [6/8] 角色合併設定 ─────────────────────────────────
     print()
     print(cyan("  [6/8] 角色合併設定"))
+
+    from core.config import parse_focus
+    print(dim("  主角會另外仔細擷取一次，描寫更細膩；代價是每段多一次請求（小說部分通常可命中快取）"))
+    print(dim("  同一人的不同名稱用 / 分隔，不同角色用逗號分隔，例如：林夜/夜哥/血姬, 蘇晴"))
+    print(dim("  主角以第一人稱「我」敘述時，可以把「我」也加進去，例如：林夜/我"))
+    cfg["focus_characters"] = parse_focus(_ask_input("主角名稱（留空 = 不使用）", ""))
+    print()
+
+    print(dim("  追蹤變化：心路歷程、關係、受傷與恢復、被催眠等，讓角色卡分清楚過去和現在"))
+    print(dim("  代價是每段再多一次請求；有填主角名稱時只追蹤主角。適合變化大的長篇"))
+    cfg["track_changes"] = _ask_bool("追蹤角色隨劇情的變化", False)
+    print()
+
+    print(dim("  長篇主角的資料可能有十萬字，模型容易抓不到重點"))
+    print(dim("  開啟後，超過 30000 字時由程式平均挑選前、中、後期的內容（不改寫，不多花請求）"))
+    cfg["limit_character_data"] = _ask_bool("限制送給模型的角色資料量", False)
+    print()
 
     cfg["alias_merge"] = _ask_bool("啟用別名自動合併（讓模型判斷哪些名字是同一個角色）", True)
     if cfg["alias_merge"]:
@@ -519,8 +601,8 @@ def run_setup():
 
     print()
     print(dim("  次要角色門檻：出現次數低於此值的角色不自動生成卡片"))
-    print(dim("  ⚠️  整本小說只有一個 chunk 時，建議設為 0 或 1"))
-    cfg["minor_role_threshold"] = _ask_int("次要角色門檻（0 = 停用篩選）", 3, 0, 100)
+    print(dim("  整本小說只有一個 chunk 時不會篩選"))
+    cfg["minor_role_threshold"] = _ask_int("次要角色門檻（0 = 停用篩選）", 2, 0, 100)
 
     # ── [7/8] 世界書設定 ───────────────────────────────────
     print()
@@ -533,10 +615,11 @@ def run_setup():
         default=[],
     )
     cfg["worldbook_type_whitelist"] = wb_whitelist
+    cfg["worldbook_merge"] = _ask_bool("合併同義的世界書條目（如「天京城」和「天京」）", True)
 
     cfg["worldbook_insertion_order"] = {
-        "rule": 10, "item": 20, "faction": 30,
-        "location": 40, "event": 50, "other": 60,
+        "rule": 100, "item": 90, "faction": 80,
+        "location": 70, "event": 60, "other": 50,
     }
 
     # ── [8/8] 其他設定 ─────────────────────────────────────
@@ -546,16 +629,26 @@ def run_setup():
     cfg["api_sleep_interval"] = _ask_int(
         "API 呼叫間隔秒數（免費額度建議 5~10，付費 1~2）", 2, 0, 60
     )
+    print(dim("  併發數：同時送出幾個請求。費用不變，速度約成倍增加；太高可能被 API 限流"))
+    print(dim("  免費額度建議 1，付費 API 可以從 4 開始試"))
+    cfg["max_workers"] = _ask_int("併發數（1 = 依序執行）", 1, 1, 64)
     cfg["force_overwrite"] = _ask_bool(
         "強制重新生成已存在的角色卡（修改模板後想刷新全部時開啟）", False
     )
     cfg["card_creator"]  = _ask_input("角色卡 creator 欄位", "novel2card")
-    cfg["worldbook_name"] = _ask_input("世界書名稱（留空自動使用小說名稱）", "")
     cfg["retry_limit"]   = _ask_int("API 失敗最大重試次數", 3, 1, 10)
 
-    # Think 模式：直接設 auto，進階用戶自己改
-    cfg["extract_thinking_mode"] = "auto"
-    cfg["analyze_thinking_mode"] = "auto"
+    print()
+    print(dim("  輸出 token 上限：0 = 不限制，使用模型自己的上限"))
+    print(dim("  若執行時提示「輸出被截斷」，代表 API 預設值偏低，請改填模型支援的最大值"))
+    cfg["extract_max_tokens"] = _ask_int("性價比模型輸出上限", 0, 0, 10000000)
+    cfg["analyze_max_tokens"] = _ask_int("高性能模型輸出上限", 0, 0, 10000000)
+
+    print()
+    print(dim("  DeepSeek 等模型預設會先思考再回答，費用和時間會多出數倍"))
+    thinking = "auto" if _ask_bool("允許模型思考", False) else False
+    cfg["extract_thinking_mode"] = thinking
+    cfg["analyze_thinking_mode"] = thinking
 
     # global_hint
     print()
@@ -576,13 +669,20 @@ def run_setup():
         ("性價比模型",       f"{cfg['model']}  （{cfg['api_base']}）"),
         ("高性能模型",       f"{cfg['pro_model']}  （{cfg['pro_api_base']}）"),
         ("每段最大字元",      str(cfg["max_chunk_chars"])),
+        ("輸出上限",         f"擷取 {cfg['extract_max_tokens'] or '模型上限'}／生成 {cfg['analyze_max_tokens'] or '模型上限'}"),
         ("擷取模板",         cfg["extract_template"]),
+        ("合併擷取",         "是" if cfg["extract_mode"] == "combined" else "否"),
         ("角色卡模板",       cfg["card_template"]),
+        ("開場白風格",       "、".join(_GREETING_STYLE_DESC[k] for k in cfg["greeting_styles"])),
         ("世界書模板",       cfg["worldbook_template"]),
+        ("主角重點擷取",     "、".join("/".join(g) for g in cfg["focus_characters"]) or "（無）"),
+        ("追蹤變化",         "開啟" if cfg["track_changes"] else "關閉"),
+        ("限制資料量",       "開啟" if cfg["limit_character_data"] else "關閉"),
         ("別名合併",         "開啟" if cfg["alias_merge"] else "關閉"),
         ("次要角色門檻",      str(cfg["minor_role_threshold"])),
         ("世界書類型",       "全部" if not cfg["worldbook_type_whitelist"] else "、".join(cfg["worldbook_type_whitelist"])),
         ("API 間隔",         f"{cfg['api_sleep_interval']} 秒"),
+        ("併發數",           str(cfg["max_workers"])),
         ("強制覆蓋",         "是" if cfg["force_overwrite"] else "否"),
         ("全局提示詞",       cfg["global_hint"] if cfg["global_hint"] else "（無）"),
     ]
@@ -598,22 +698,12 @@ def run_setup():
         return
 
     # ── 寫入 config.yaml ───────────────────────────────────
-    # 讀取原始 config 保留路徑設定區塊，只覆蓋用戶設定的部分
-    with open(config_path, "r", encoding="utf-8") as f:
-        original = yaml.safe_load(f)
-
-    # 保留路徑設定（不在引導中修改）
-    path_keys = [
-        "chunk_output_dir", "mapping_file",
-        "char_response_dir", "char_raw_dir", "char_bad_dir", "char_progress_file",
-        "wb_response_dir", "wb_raw_dir", "wb_bad_dir", "wb_progress_file",
-        "wb_gen_progress_file", "role_output_dir", "minor_role_dir",
-        "worldbook_raw_dir", "card_output_dir", "draft_card_dir",
-        "worldbook_output_dir", "log_file",
-    ]
-    for k in path_keys:
-        if k in original:
-            cfg[k] = original[k]
+    # 引導沒問到的設定（路徑、chapter_regex 等）沿用原值
+    with open(config_path, "r", encoding="utf-8-sig") as f:
+        original = yaml.safe_load(f) or {}
+    cfg = {**original, **cfg}
+    for k in _LEGACY_KEYS:
+        cfg.pop(k, None)
 
     # 寫入（保留原始檔案的注釋是做不到的，直接用程式生成乾淨版本）
     with open(config_path, "w", encoding="utf-8") as f:
@@ -621,7 +711,7 @@ def run_setup():
 
     print()
     print(green("  ✅ config.yaml 已寫入"))
-    print(dim("  注意：原始檔案的注釋已被清除，如需找回請參考備份或 README"))
+    print(dim("  注意：config.yaml 的註解已被清除，各欄位說明請看 config.example.yaml"))
     print(dim("  若需要修改 global_hint 為多行內容，請直接編輯 config.yaml"))
 
     # 建立資料目錄
@@ -629,7 +719,7 @@ def run_setup():
         "data/chunks", "data/responses/characters", "data/responses/worldbook",
         "data/raw_responses/characters", "data/raw_responses/worldbook",
         "data/bad_chunks/characters", "data/bad_chunks/worldbook",
-        "data/roles_json", "data/roles_json_minor", "data/worldbook_raw",
+        "data/roles_json", "data/roles_json_minor",
         "data/cards", "data/cards_draft", "data/worldbook", "data/logs",
     ]
     for d in dirs:
@@ -654,8 +744,7 @@ def run_init():
     print(cyan("  [1/4] 環境檢查"))
     missing_pkgs = []
     for pkg, import_name in [
-        ("openai",   "openai"),
-        ("yaml",     "yaml"),
+        ("pyyaml",   "yaml"),
         ("tqdm",     "tqdm"),
     ]:
         try:
@@ -672,36 +761,26 @@ def run_init():
         pause()
         return
 
-    # 2. 小說檔案檢查
+    # 2. config.yaml 檢查與引導
+    from core.config import ensure_config_file, is_unset
     print()
-    print(cyan("  [2/4] 小說檔案"))
-    novel_path = Path("a.txt")
-    if novel_path.exists():
-        size = novel_path.stat().st_size
-        print(green(f"    ✅ a.txt 存在（{size:,} bytes）"))
-    else:
-        print(yellow("    ⚠️  找不到 a.txt"))
-        print(dim("       請將小說文字檔命名為 a.txt 放在此目錄，"))
-        print(dim("       或在 config.yaml 的 input_file 設定其他路徑"))
-
-    # 3. config.yaml 檢查與引導
-    print()
-    print(cyan("  [3/4] config.yaml 設定"))
-    config_path = Path("config.yaml")
-    if not config_path.exists():
-        print(red("    ❌ config.yaml 不存在"))
-        print(dim("       請確認 config.yaml 與 run_all.py 在同一目錄"))
+    print(cyan("  [2/4] config.yaml 設定"))
+    try:
+        if ensure_config_file():
+            print(green("    ✅ 已從 config.example.yaml 建立 config.yaml"))
+        else:
+            print(green("    ✅ config.yaml 存在"))
+    except FileNotFoundError as e:
+        print(red(f"    ❌ {e}"))
         pause()
         return
 
-    print(green("    ✅ config.yaml 存在"))
+    import yaml
+    with open("config.yaml", "r", encoding="utf-8-sig") as f:
+        cfg = yaml.safe_load(f) or {}
+
     print()
     print(dim("    以下設定需要填入才能正常運作："))
-
-    import yaml
-    with open(config_path, "r", encoding="utf-8") as f:
-        cfg = yaml.safe_load(f)
-
     fields = [
         ("api_key",      "性價比模型 API Key（擷取用）"),
         ("api_base",     "性價比模型 API Base URL"),
@@ -709,27 +788,50 @@ def run_init():
         ("pro_api_key",  "高性能模型 API Key（生成用）"),
         ("pro_api_base", "高性能模型 API Base URL"),
         ("pro_model",    "高性能模型名稱"),
-        ("novel_title",  "小說名稱"),
     ]
 
-    placeholder_values = {"your_api_key_here", "your_pro_api_key_here",
-                          "your_model_name_here", "your_pro_model_name_here"}
     all_ok = True
     for key, label in fields:
-        val = cfg.get(key, "")
-        if not val or str(val) in placeholder_values:
+        val = cfg.get(key)
+        if is_unset(val):
             print(yellow(f"    ⚠️  {key}（{label}）尚未設定"))
             all_ok = False
         else:
-            # API key 只顯示前後幾碼
             display = str(val)
-            if "key" in key.lower() and len(display) > 8:
-                display = display[:4] + "****" + display[-4:]
+            if key.endswith("api_key"):
+                # 只顯示前後幾碼，太短的完全遮蔽
+                display = display[:4] + "****" + display[-4:] if len(display) > 12 else "****"
             print(green(f"    ✅ {key} = {display}"))
+    if cfg.get("novel_title") in (None, "", "未命名小說"):
+        print(dim("    ·  novel_title 尚未設定，會使用「未命名小說」（不影響執行）"))
 
     if not all_ok:
         print()
-        print(dim("    請用文字編輯器開啟 config.yaml 填入上述設定"))
+        print(dim("    請用 [s] 從零開始設定，或用文字編輯器開啟 config.yaml 填入"))
+
+    # 3. 小說檔案檢查
+    print()
+    print(cyan("  [3/4] 小說檔案"))
+    novel_path = Path(cfg.get("input_file") or "a.txt")
+    if novel_path.is_file():
+        from core.file_utils import decode_novel
+        raw = novel_path.read_bytes()
+        try:
+            text, encoding = decode_novel(raw, cfg.get("input_encoding") or "auto")
+        except LookupError:
+            print(red(f"    ❌ input_encoding「{cfg['input_encoding']}」不是有效的編碼名稱"))
+            all_ok = False
+        else:
+            print(green(f"    ✅ {novel_path} 存在（{len(raw):,} bytes，{len(text):,} 字，{encoding}）"))
+            print(dim(f"       開頭：{' '.join(text[:200].split())[:40]}"))
+            if not text.strip():
+                print(yellow("    ⚠️  檔案是空的"))
+                all_ok = False
+    else:
+        print(yellow(f"    ⚠️  找不到 {novel_path}"))
+        print(dim("       請將小說文字檔命名為 a.txt 放在此目錄，"))
+        print(dim("       或在 config.yaml 的 input_file 設定其他路徑"))
+        all_ok = False
 
     # 4. 資料目錄預建
     print()
@@ -744,7 +846,6 @@ def run_init():
         "data/bad_chunks/worldbook",
         "data/roles_json",
         "data/roles_json_minor",
-        "data/worldbook_raw",
         "data/cards",
         "data/cards_draft",
         "data/worldbook",
@@ -758,8 +859,87 @@ def run_init():
     if all_ok:
         print(green("  初始化完成，可以開始使用！"))
     else:
-        print(yellow("  請填寫 config.yaml 中標示 ⚠️ 的設定後再開始使用"))
+        print(yellow("  請處理上面標示 ⚠️ 或 ❌ 的項目後再開始使用"))
 
+    pause()
+
+
+# ============================================================
+#  試跑與重做
+# ============================================================
+
+def run_trial():
+    """用前幾段跑完角色卡流程。擷取結果與正式流程共用，角色卡另外存放。"""
+    print()
+    print(dim("  只擷取前幾段並做成角色卡，用來確認設定和效果，費用很低"))
+    print(dim("  擷取過的段落之後跑完整流程時會直接沿用；角色卡存在 data/trial/，不會混進正式結果"))
+    count = _ask_int("試跑幾段", 3, 1, 100)
+
+    from core.config import load_config
+    trial = Path(load_config(force_reload=True).get("trial_dir") or "data/trial")
+    run_steps(FLOW_FULL_CHAR, {
+        "test_chunks":     count,
+        "force_overwrite": True,
+        "role_output_dir": str(trial / "roles_json"),
+        "minor_role_dir":  str(trial / "roles_json_minor"),
+        "card_output_dir": str(trial / "cards"),
+        "draft_card_dir":  str(trial / "cards_draft"),
+    })
+    print(dim(f"  試跑的角色卡在 {trial / 'cards'}/"))
+    pause()
+
+
+def redo_characters():
+    """列出已整合的角色，只重新生成選中的角色卡。"""
+    from core.config import load_config
+    role_dir = Path(load_config(force_reload=True).get("role_output_dir") or "data/roles_json")
+    names = sorted(
+        f.stem for f in role_dir.glob("*.json") if f.name != "character_stats.json"
+    )
+    print()
+    if not names:
+        print(yellow("  還沒有角色資料，請先執行到步驟 03"))
+        pause()
+        return
+
+    for i, name in enumerate(names, 1):
+        print(f"    [{bold(str(i))}] {name}")
+    print()
+    print(yellow("  會覆蓋這些角色現有的卡片，想保留的話請先另存"))
+    raw = _ask_input("選擇編號，多個以空格分隔（Enter 取消）")
+    chosen = [
+        names[int(t) - 1] for t in raw.replace(",", " ").split()
+        if t.isdecimal() and 1 <= int(t) <= len(names)
+    ]
+    if chosen:
+        print(f"  即將重做：{'、'.join(chosen)}")
+        run_steps(["5"], {"only_characters": chosen})
+    else:
+        print(dim("  已取消"))
+    pause()
+
+
+# ============================================================
+#  消耗統計
+# ============================================================
+
+def show_usage():
+    """顯示目前這本小說累計的請求數、token 與費用"""
+    import core.config as _cfg_mod
+    import core.usage as usage
+
+    _cfg_mod._config_cache = None  # 讀到剛修改的 prices
+    print()
+    print(bold("  消耗統計（目前這本小說的累計，單位為 token）"))
+    print(dim("  " + "─" * 44))
+    try:
+        lines = usage.format_usage(usage.load())
+    except FileNotFoundError as e:
+        lines = [f"  {e}"]
+    for line in lines or ["  還沒有任何紀錄"]:
+        print(line)
+    print()
+    print(dim("  在 config.yaml 的 prices 填入單價即可估算費用，實際金額以 API 帳單為準"))
     pause()
 
 
@@ -776,10 +956,11 @@ def handle_main_menu(choice: str):
         pause()
 
     elif choice == "b":
-        print_flow_preview(FLOW_FULL_ALL)
+        flow = flow_full_all()
+        print_flow_preview(flow)
         ans = ask("  確認執行？[y/n]：", ["y", "n"])
         if ans == "y":
-            run_steps(FLOW_FULL_ALL)
+            run_steps(flow)
         pause()
 
     elif choice == "c":
@@ -803,6 +984,15 @@ def handle_main_menu(choice: str):
             if ans == "y":
                 run_steps(chosen)
         pause()
+
+    elif choice == "t":
+        run_trial()
+
+    elif choice == "r":
+        redo_characters()
+
+    elif choice == "u":
+        show_usage()
 
     elif choice == "s":
         run_setup()
