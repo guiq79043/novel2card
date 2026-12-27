@@ -331,7 +331,7 @@ _CARD_STYLES = {
 - description 約 600～1000 字，寫得有畫面感
 - personality 約 400～700 字，寫出角色矛盾的一面
 - first_mes 約 300～500 字，描寫環境與氣氛
-- mes_example 寫 3 段，{{char}} 每次回應約 150～250 字""",
+- mes_example 寫 5 段，{{char}} 每次回應約 150～250 字""",
     "concise": """\
 - description 約 120～200 字
 - personality 約 60～100 字，寫 3～5 個特質
@@ -348,7 +348,7 @@ _CARD_SCHEMA = """\
   "personality": "性格、弱點、對不同人的態度、說話習慣",
   "scenario": "{{char}} 和 {{user}} 在什麼情況下相遇，約 100 字",
   "first_mes": "開場白",
-  "mes_example": "<START>\\n{{user}}: 使用者的話\\n{{char}}: 角色的動作和台詞\\n<START>\\n{{user}}: 另一個情境的話\\n{{char}}: 角色的動作和台詞",
+  "mes_example": "<START>\\n{{user}}: 使用者的話\\n{{char}}: 角色的動作和台詞\\n<START>\\n{{user}}: 另一個情境的話\\n{{char}}: 以台詞為主的回應",
   "creator_notes": "給使用者的一句建議",
   "tags": ["性別", "性格", "身份"]
 }"""
@@ -371,7 +371,8 @@ _GREETING_RULES = """\
 
 _EXAMPLE_RULES = """\
 - 每一段都用 <START> 開頭，各段的情境和情緒要不同
-- {{user}} 只說一兩句，{{char}} 的回應要有動作和台詞，台詞用「」
+- {{user}} 只說一兩句，{{char}} 的台詞用「」
+- 第一段動作和台詞並重，第二段以台詞為主，之後輪流。以台詞為主的可以短一點，不要硬湊描寫
 - 台詞優先直接用「原文台詞」裡的句子，不夠再模仿語氣補寫。括號裡是當時的情況，不要抄進去"""
 
 
