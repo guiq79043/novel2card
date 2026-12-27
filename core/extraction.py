@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Callable
 
 import core.logger as log
+import core.parallel as parallel
 import core.usage as usage
 from core.api_client import (
     make_extract_client, make_analyze_client,
@@ -313,7 +314,7 @@ def run_extraction(*keys: str):
     sleep_interval = float(get("api_sleep_interval", 2))
     failed: set[str] = set()
 
-    for chunk_name in log.progress(todo, desc=f"擷取{labels}資料", unit="chunk"):
+    def process(chunk_name: str):
         text   = chunks[chunk_name]
         needed = tuple(key for key in keys if chunk_name in pending[key])
 
@@ -344,6 +345,8 @@ def run_extraction(*keys: str):
                 )
             save(key, "characters", items)
             time.sleep(sleep_interval)
+
+    parallel.run(todo, process, desc=f"擷取{labels}資料", unit="chunk")
 
     log.section(f"{labels}資料擷取完成")
     if failed:

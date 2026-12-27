@@ -41,6 +41,7 @@ from core.api_client import (
 from core.prompts import build_world_merge_messages, build_worldbook_messages
 from core.progress import ProgressTracker
 import core.logger as log
+import core.parallel as parallel
 import core.usage as usage
 
 
@@ -482,18 +483,20 @@ def main():
     success_count = 0
     failed_count  = 0
 
-    for pkey in log.progress(pending, desc="生成世界書條目", unit="個"):
-        raw_entry = collected[pkey]
-        entry_name = raw_entry["name"]
-
+    def generate(pkey: str) -> dict | None:
         result = generate_entry(
             pkey=pkey,
-            raw_entry=raw_entry,
+            raw_entry=collected[pkey],
             client=client,
             pro_model=pro_model,
             thinking_mode=thinking_mode,
         )
+        time.sleep(sleep_interval)
+        return result
 
+    def save(pkey: str, result: dict | None):
+        nonlocal success_count, failed_count
+        entry_name = collected[pkey]["name"]
         if result is not None:
             generated[pkey] = result
             # 先寫快取再標記完成，中途中斷也不會出現「已完成但沒有內容」
@@ -506,7 +509,7 @@ def main():
             log.warning(f"✗ {entry_name}（跳過）")
             failed_count += 1
 
-        time.sleep(sleep_interval)
+    parallel.run(pending, generate, save, desc="生成世界書條目")
 
     # ── 第五步：按 type 分檔輸出 ───────────────────────────
     log.section("第五步：輸出世界書檔案")

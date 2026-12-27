@@ -25,6 +25,7 @@ from core.prompts import (
     CHARACTER_FIELDS, build_card_messages, build_greeting_messages, greeting_styles,
 )
 import core.logger as log
+import core.parallel as parallel
 import core.usage as usage
 
 
@@ -357,12 +358,16 @@ def main():
     if last_chunk > 0:
         log.info(f"只使用第 {last_chunk} 段以前的資料，檔名會加上「_第{last_chunk}段」")
 
+    sleep_interval = float(get("api_sleep_interval", 2))
+
     success_count = 0
     skip_count    = 0
     draft_count   = 0
     error_count   = 0
 
-    for role_file in log.progress(role_files, desc="生成角色卡", unit="個"):
+    # 先挑出需要生成的角色：{角色名: (資料, 角色卡路徑, 草稿路徑)}
+    jobs: dict[str, tuple[list, Path, Path]] = {}
+    for role_file in role_files:
         character_name = role_file.stem
         safe_name      = safe_filename(character_name)
         if last_chunk > 0:  # 不同時間點的卡片可以並存
@@ -395,9 +400,11 @@ def main():
             skip_count += 1
             continue
 
-        log.info(f"處理：{character_name}（{len(entries)} 筆來源資料）")
+        jobs[character_name] = (entries, card_path, draft_path)
 
-        # 生成角色卡
+    def generate(character_name: str) -> dict | None:
+        entries = jobs[character_name][0]
+        log.info(f"處理：{character_name}（{len(entries)} 筆來源資料）")
         card = process_single_character(
             character_name=character_name,
             entries=entries,
@@ -407,7 +414,12 @@ def main():
             creator=creator,
             thinking_mode=thinking_mode,
         )
+        time.sleep(sleep_interval)
+        return card
 
+    def save(character_name: str, card: dict | None):
+        nonlocal success_count, draft_count
+        entries, card_path, draft_path = jobs[character_name]
         if card is not None:
             if last_chunk > 0:
                 card["data"]["character_version"] = f"第{last_chunk}段"
@@ -421,7 +433,7 @@ def main():
             log.warning(f"✗ {character_name} → 草稿卡已儲存至 {draft_path.name}")
             draft_count += 1
 
-        time.sleep(2)
+    parallel.run(list(jobs), generate, save, desc="生成角色卡")
 
     # 統計
     log.section("角色卡生成完成")

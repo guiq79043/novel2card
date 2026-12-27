@@ -613,6 +613,9 @@ def run_setup():
     cfg["api_sleep_interval"] = _ask_int(
         "API 呼叫間隔秒數（免費額度建議 5~10，付費 1~2）", 2, 0, 60
     )
+    print(dim("  併發數：同時送出幾個請求。費用不變，速度約成倍增加；太高可能被 API 限流"))
+    print(dim("  免費額度建議 1，付費 API 可以從 4 開始試"))
+    cfg["max_workers"] = _ask_int("併發數（1 = 依序執行）", 1, 1, 64)
     cfg["force_overwrite"] = _ask_bool(
         "強制重新生成已存在的角色卡（修改模板後想刷新全部時開啟）", False
     )
@@ -660,6 +663,7 @@ def run_setup():
         ("次要角色門檻",      str(cfg["minor_role_threshold"])),
         ("世界書類型",       "全部" if not cfg["worldbook_type_whitelist"] else "、".join(cfg["worldbook_type_whitelist"])),
         ("API 間隔",         f"{cfg['api_sleep_interval']} 秒"),
+        ("併發數",           str(cfg["max_workers"])),
         ("強制覆蓋",         "是" if cfg["force_overwrite"] else "否"),
         ("全局提示詞",       cfg["global_hint"] if cfg["global_hint"] else "（無）"),
     ]

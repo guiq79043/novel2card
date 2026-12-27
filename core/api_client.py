@@ -4,13 +4,14 @@
 
 import re
 import json
+import math
 import time
 from typing import Any, Callable
 
 import core.logger as log
 import core.usage as usage
 from core.config import get, max_tokens_for
-from core.http_client import ApiError, ChatClient
+from core.http_client import ApiError, ChatClient, check_abort
 from core.prompts import build_repair_messages
 
 
@@ -154,6 +155,17 @@ _OPTIONAL_PARAMS = ("temperature", "stream_options")
 _unsupported: set[tuple[str, str]] = set()
 
 
+# 遇到限流時，所有執行緒都等到這個時間點之後才繼續送出請求
+_cooldown_until = 0.0
+
+
+def _pause(seconds: float):
+    """等待指定秒數，期間可以被中斷。"""
+    for _ in range(math.ceil(seconds)):
+        check_abort()
+        time.sleep(1)
+
+
 class _OutputRejected(Exception):
     """輸出已收到但不可用，且原樣重試沒有意義。"""
 
@@ -261,8 +273,11 @@ def call_api(
     if max_tokens:
         params["max_tokens"] = max_tokens
 
+    global _cooldown_until
     attempt = 1
     while True:
+        _pause(_cooldown_until - time.monotonic())
+        check_abort()
         try:
             content = _stream_once(client, params, timeout)
             if thinking_mode not in (False, "false"):
@@ -277,6 +292,7 @@ def call_api(
             return None
 
         except Exception as e:
+            check_abort()  # 連線是被我們自己切斷的，不是 API 的問題
             err_str = str(e)
             status = e.status if isinstance(e, ApiError) else None
 
@@ -307,5 +323,8 @@ def call_api(
                 f"API 呼叫失敗（第 {attempt}/{retry_limit} 次）：{err_str}\n"
                 f"  → {'限流，' if is_rate_limit else ''}等待 {wait} 秒後重試"
             )
-            time.sleep(wait)
+            if is_rate_limit:
+                _cooldown_until = max(_cooldown_until, time.monotonic() + wait)
+            else:
+                _pause(wait)
             attempt += 1

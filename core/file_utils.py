@@ -64,9 +64,13 @@ def read_json(path: str | Path) -> any:
 
 
 def write_json(path: str | Path, data: any, indent: int = 2):
-    Path(path).parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "w", encoding="utf-8") as f:
+    """先寫到暫存檔再取代，程式被強制結束時不會留下寫到一半的檔案。"""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_name(path.name + ".tmp")
+    with open(temp, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=indent)
+    temp.replace(path)
 
 
 def append_to_json_list(path: str | Path, record: dict):

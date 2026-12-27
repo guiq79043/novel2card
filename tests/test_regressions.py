@@ -8,8 +8,9 @@ import shutil
 import sys
 import tempfile
 import threading
+import time
 import unittest
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -19,6 +20,8 @@ import yaml
 
 import core.api_client as api
 import core.config as config
+import core.http_client as http_client
+import core.parallel as parallel
 import core.prompts as prompts
 import core.usage as usage
 from core.errors import StepError
@@ -88,7 +91,7 @@ def user_text(body):
 
 class PipelineCase(unittest.TestCase):
     def setUp(self):
-        self.server = HTTPServer(("127.0.0.1", 0), FakeAPI)
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), FakeAPI)
         threading.Thread(target=self.server.serve_forever, args=(0.01,), daemon=True).start()
         self.dir = tempfile.mkdtemp()
         self.old_cwd = os.getcwd()
@@ -96,6 +99,8 @@ class PipelineCase(unittest.TestCase):
         shutil.copy(ROOT / "config.example.yaml", self.dir)
         FakeAPI.requests = []
         api._unsupported.clear()
+        api._cooldown_until = 0.0
+        http_client.reset_abort()
         self.sleep, api.time.sleep = api.time.sleep, lambda s: None
         base = f"http://127.0.0.1:{self.server.server_port}/v1"
         self.configure(
@@ -524,6 +529,90 @@ class PipelineCase(unittest.TestCase):
         self.assertEqual(len(focused), 1)
         self.assertEqual(focused[0]["aliases"], ["小夜", "阿夜", "夜哥"])
         self.assertNotIn("夜哥", [e["原始名字"] for e in entries])  # 已被重點擷取取代
+
+    # ---------- 併發 ----------
+
+    def split_into(self, count):
+        self.configure(max_chunk_chars=30)
+        self.write_and_split("".join(f"第{i}章\n{i:02d}{'字' * 20}\n" for i in range(1, count + 1)))
+
+    def test_concurrent_extraction(self):
+        self.split_into(8)
+        self.configure(max_workers=4, focus_characters=[["林夜"]], track_changes=True)
+        together = threading.Barrier(4)
+
+        def reply(b):
+            text = user_text(b)
+            if "請整理以上" in text:
+                together.wait(5)  # 沒有真的同時送出 4 個就會逾時失敗
+            return ok({"characters": [{"name": "林夜", "changes": ["a → b"], "background": text[5:20]}]})
+        FakeAPI.reply = reply
+        characters.main()
+
+        self.assertEqual(len(FakeAPI.requests), 24)
+        self.assertEqual({v["status"] for v in read_json("data/progress_characters.json").values()}, {"success"})
+        for i in range(1, 9):  # 結果沒有寫到別的 chunk
+            data = read_json(f"data/responses/focus/chunk_{i:03d}.json")
+            self.assertIn(f"{i:02d}", data["characters"][0]["background"])
+        # 統計沒有漏算，也沒有記到別的步驟
+        self.assertEqual({k: v["cheap"]["requests"] for k, v in usage.load().items()},
+                         {"資料擷取": 8, "主角重點擷取": 8, "狀態變化擷取": 8})
+
+    def test_concurrent_generation(self):
+        self.configure(max_workers=4)
+        Path("data/roles_json").mkdir(parents=True)
+        for i in range(6):
+            Path(f"data/roles_json/角色{i}.json").write_text(json.dumps([{"name": f"角色{i}"}]))
+
+        def reply(b):
+            text = user_text(b)
+            if "世界書條目" in text:
+                return ok({"name": "n", "keywords": ["k"], "content": text.split("名稱：")[1].split("\n")[0]})
+            return ok({"name": text.split("請為「")[1].split("」")[0], "description": "d"})
+        FakeAPI.reply = reply
+        cards.main()
+        for i in range(6):
+            self.assertEqual(read_json(f"data/cards/角色{i}.json")["data"]["name"], f"角色{i}")
+
+        self.configure(worldbook_merge=False)
+        self.write_entries(*[("rule", f"規則{i}") for i in range(6)])
+        make_book.main()
+        self.assertEqual([e["content"] for e in self.book("規則").values()], [f"規則{i}" for i in range(6)])
+
+    def test_interrupt_stops_everything_at_once(self):
+        self.split_into(6)
+        self.configure(max_workers=3)
+        release = threading.Event()
+
+        def reply(b):
+            if "\n01字" not in user_text(b):
+                release.wait(20)  # 其他請求一直沒有回應
+            return ok({"characters": []})
+        FakeAPI.reply = reply
+        original = parallel.run
+
+        def interrupt(*_):
+            raise KeyboardInterrupt
+        parallel.run = lambda items, work, **kw: original(items, work, interrupt, **kw)
+        try:
+            start = time.monotonic()
+            with self.assertRaises(KeyboardInterrupt):
+                characters.main()
+            self.assertLess(time.monotonic() - start, 5)
+        finally:
+            parallel.run = original
+            release.set()
+        # 執行緒全部結束，被中斷的不算失敗，重跑時補完
+        self.assertFalse([t for t in threading.enumerate() if "ThreadPool" in t.name])
+        self.assertEqual({k: v["status"] for k, v in read_json("data/progress_characters.json").items()},
+                         {"chunk_001": "success"})
+        characters.main()
+        self.assertEqual(len(read_json("data/progress_characters.json")), 6)
+
+    def test_rate_limit_slows_every_thread(self):
+        FakeAPI.reply = lambda b: (429, "slow") if len(FakeAPI.requests) == 1 else ("好", "stop")
+        self.assertEqual(self.call(), "好")
+        self.assertGreater(api._cooldown_until, time.monotonic())
 
     # ---------- 狀態變化 ----------
 

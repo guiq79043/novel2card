@@ -4,6 +4,8 @@
 # 每次請求後立刻寫入 data/usage.json，中途中斷也不會遺失。
 # 只計算 API 回報的數字，不自行估算；沒有回報的請求另外計數。
 
+import contextvars
+import threading
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -13,8 +15,9 @@ from core.file_utils import read_json, write_json
 
 _FIELDS = ("requests", "unreported", "input", "cached", "output")
 
-_step = "其他"
-_depth = 0
+# 每個執行緒的工作各有自己的步驟名稱；None 代表不在任何步驟內
+_step = contextvars.ContextVar("usage_step", default=None)
+_lock = threading.Lock()
 _run: dict = {}   # 本次執行的用量，結構與檔案相同：{步驟: {模型: {欄位: 數字}}}
 
 
@@ -28,17 +31,15 @@ def step(name: str):
     將區塊內的請求歸到指定步驟（也可以當裝飾器使用）。
     可以巢狀；最外層結束時輸出本次用量，失敗或中斷時也會輸出。
     """
-    global _step, _depth
-    previous, _step = _step, name
-    if _depth == 0:
+    outermost = _step.get() is None
+    if outermost:
         _run.clear()
-    _depth += 1
+    token = _step.set(name)
     try:
         yield
     finally:
-        _step = previous
-        _depth -= 1
-        if _depth == 0 and _run:
+        _step.reset(token)
+        if outermost and _run:
             log.info("本次消耗：\n" + "\n".join(format_usage(_run)))
 
 
@@ -53,15 +54,17 @@ def record(model: str, usage: dict | None):
         counts["output"] = usage.get("completion_tokens") or 0
         counts["cached"] = _cached_tokens(usage)
 
-    total = load()
-    for data in (_run, total):
-        row = data.setdefault(_step, {}).setdefault(model, dict.fromkeys(_FIELDS, 0))
-        for field, value in counts.items():
-            row[field] = row.get(field, 0) + value
-    try:
-        write_json(_usage_file(), total)
-    except OSError as e:
-        log.warning(f"消耗統計寫入失敗：{e}")
+    step_name = _step.get() or "其他"
+    with _lock:
+        total = load()
+        for data in (_run, total):
+            row = data.setdefault(step_name, {}).setdefault(model, dict.fromkeys(_FIELDS, 0))
+            for field, value in counts.items():
+                row[field] = row.get(field, 0) + value
+        try:
+            write_json(_usage_file(), total)
+        except OSError as e:
+            log.warning(f"消耗統計寫入失敗：{e}")
 
 
 def _cached_tokens(usage: dict) -> int:

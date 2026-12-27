@@ -8,8 +8,10 @@ import http.client
 import json
 import socket
 import ssl
+import threading
 import urllib.error
 import urllib.request
+import weakref
 from typing import Iterator
 
 _CONNECT_TIMEOUT = 30       # 建立連線的上限（秒）；等待回應的時間由呼叫端決定
@@ -31,6 +33,39 @@ class ApiError(Exception):
 #  連線
 # ============================================================
 
+_aborting = threading.Event()
+_sockets: "weakref.WeakSet[socket.socket]" = weakref.WeakSet()
+_sockets_lock = threading.Lock()
+
+
+class Aborted(BaseException):
+    """
+    使用者中斷，或其他執行緒發生嚴重錯誤。
+    繼承 BaseException，才不會被當成一般錯誤而重試或標記為失敗。
+    """
+
+
+def abort_all():
+    """切斷所有進行中的連線，讓等待回應的執行緒立刻結束。"""
+    _aborting.set()
+    with _sockets_lock:
+        for sock in list(_sockets):
+            try:
+                # 直接呼叫底層的 shutdown；SSLSocket 的版本會改動其他執行緒正在使用的狀態
+                socket.socket.shutdown(sock, socket.SHUT_RDWR)
+            except OSError:
+                pass  # 已經關閉
+
+
+def reset_abort():
+    _aborting.clear()
+
+
+def check_abort():
+    if _aborting.is_set():
+        raise Aborted()
+
+
 class _QuickConnect:
     """連線階段使用較短的逾時，連上之後才換成呼叫端指定的逾時。"""
 
@@ -41,6 +76,9 @@ class _QuickConnect:
         finally:
             self.timeout = read_timeout
         self.sock.settimeout(read_timeout)
+        with _sockets_lock:
+            _sockets.add(self.sock)
+        check_abort()  # 連線期間才被中斷的，這裡攔下
 
 
 class _HTTPConnection(_QuickConnect, http.client.HTTPConnection):

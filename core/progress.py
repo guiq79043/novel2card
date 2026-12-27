@@ -20,6 +20,7 @@
 #   - status = "failed"  → 重新處理
 #   - status = "skipped" → 重新處理
 
+import threading
 import time
 from pathlib import Path
 
@@ -40,6 +41,7 @@ class ProgressTracker:
     def __init__(self, progress_file: str | Path):
         self.path = Path(progress_file)
         self._data: dict = {}
+        self._lock = threading.Lock()
         self._load()
 
     # ── 載入 ──────────────────────────────────────────────
@@ -108,13 +110,14 @@ class ProgressTracker:
         self._update(chunk_name, STATUS_SKIPPED, note)
 
     def _update(self, chunk_name: str, status: str, note: str, fingerprint: str = ""):
-        self._data[chunk_name] = {
-            "status":    status,
-            "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
-            "note":      note,
-            "fingerprint": fingerprint,
-        }
-        self._save()
+        with self._lock:
+            self._data[chunk_name] = {
+                "status":    status,
+                "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "note":      note,
+                "fingerprint": fingerprint,
+            }
+            self._save()
 
     # ── 清理舊記錄 ────────────────────────────────────────
 
