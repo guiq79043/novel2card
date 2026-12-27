@@ -1,6 +1,8 @@
 # =====================================================
-#  novel2card 設定檔
-#  填完這個就可以直接跑了，下面有詳細說明
+#  novel2card 設定檔範本
+#
+#  第一次執行時會自動複製成 config.yaml，請修改 config.yaml，
+#  不要把 API key 填在這個範本裡（範本會被 git 提交，config.yaml 不會）
 # =====================================================
 
 
@@ -8,6 +10,14 @@
 
 # 小說名稱，會用在：角色卡的 tags 欄位、世界書的檔案名稱
 novel_title: "未命名小說"
+
+# 小說檔案路徑
+input_file: "a.txt"
+
+# 小說檔案編碼
+#   "auto" → 自動判斷（UTF-8 / UTF-16 / GBK / GB18030 / Big5）
+#   判斷錯誤導致亂碼時可手動指定，例如 "gb18030"、"big5"
+input_encoding: "auto"
 
 # 是否輸出詳細的 debug 訊息（true = 顯示 API 呼叫細節、JSON 解析過程）
 debug_mode: true
@@ -46,6 +56,19 @@ pro_api_base: "填入你的api網址"
 pro_model:    "填入你要用的模型"
 
 
+# ===== 輸出長度設定 =====
+
+# 單次輸出的最大 token 數（思考過程通常也計算在內）
+#   0      → 不指定，由 API 使用模型自己的上限（預設）
+#   正整數 → 自行限制，不可超過模型支援的最大值
+#
+# 有些 API 在不指定時會套用偏低的預設值。輸出被截斷時程式會明確報錯，
+# 這時請填入模型支援的最大輸出（查閱該模型的官方文件）。
+# 模型陷入無限重複時，程式會自動偵測並中止，不需要靠調低上限來防範。
+extract_max_tokens: 0   # 性價比模型
+analyze_max_tokens: 0   # 高性能模型
+
+
 # ===== Think 模式設定 =====
 # 部分模型（如 DeepSeek R1、Gemini 2.5 Pro）在推理時會輸出思考過程
 # 這個設定控制如何處理這些思考內容
@@ -57,10 +80,6 @@ extract_thinking_mode: "auto"
 
 # 分析模型的 think 處理方式（同上）
 analyze_thinking_mode: "auto"
-
-# Gemini 思考 token 預算（只對 Gemini 模型有效，其他模型忽略此設定）
-# -1 = 讓模型自動決定，0 = 關閉思考，正整數 = 指定最多用多少 token 思考
-# thinking_budget: -1
 
 
 # ===== 全局提示詞注入 =====
@@ -105,12 +124,6 @@ card_template: "default"
 worldbook_template: "narrative"
 
 
-# ===== 輸出設定 =====
-
-# 世界書名稱（留空則自動使用「{novel_title}_世界書」）
-worldbook_name: ""
-
-
 # ===== 世界書細項設定 =====
 
 # 白名單：只處理以下 type 的條目，其餘忽略
@@ -121,15 +134,16 @@ worldbook_name: ""
 # worldbook_type_whitelist: ["rule", "item"]
 worldbook_type_whitelist: []
 
-# 條目注入優先順序（數字越小越優先注入到對話上下文）
-# 預設：rule(10) > item(20) > faction(30) > location(40) > event(50) > other(60)
+# 條目優先順序，對應 SillyTavern 的 Order 欄位
+# 數字越大越優先：世界書預算不足時先保留，且插入位置更靠近對話末端
+# 預設：rule(100) > item(90) > faction(80) > location(70) > event(60) > other(50)
 worldbook_insertion_order:
-  rule:     10
-  item:     20
-  faction:  30
-  location: 40
-  event:    50
-  other:    60
+  rule:     100
+  item:     90
+  faction:  80
+  location: 70
+  event:    60
+  other:    50
 
 
 # ===== 角色合併設定 =====
@@ -147,7 +161,7 @@ alias_merge_model: "extract"
 # 角色很多的小說可以適當降低，避免單次 prompt 太長
 alias_merge_batch_size: 50
 
-# 次要角色門檻：出現次數（被擷取到的條目總數）低於此值的角色，
+# 次要角色門檻：合併別名後，出現次數（被擷取到的條目總數）低於此值的角色，
 # 會被移到 data/roles_json_minor/ 資料夾，不自動生成角色卡
 # 設為 0 → 停用篩選，所有角色都生成卡片
 # ⚠️ 注意：整本小說只有一個 chunk 時，所有角色出現次數都是 1，
@@ -207,8 +221,9 @@ wb_gen_progress_file: "data/progress_worldbook_gen.json"
 role_output_dir:     "data/roles_json"
 # 次要角色資料夾（手動移回 roles_json 才會生成卡片）
 minor_role_dir:      "data/roles_json_minor"
-worldbook_raw_dir:   "data/worldbook_raw"
 card_output_dir:     "data/cards"
 draft_card_dir:      "data/cards_draft"
 worldbook_output_dir: "data/worldbook"
+# 換小說時，上一本的所有輸出會移到這裡
+archive_dir:         "data/archive"
 log_file:            "data/logs/system.log"

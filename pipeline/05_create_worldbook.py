@@ -22,14 +22,16 @@
 #   data/worldbook/{novel_title}_其他.json
 #   data/progress_worldbook_gen.json   ← 生成進度（獨立於擷取進度）
 
+import json
 import time
-import uuid
 from collections import defaultdict
 from pathlib import Path
 
-from core.config import get, load_config
+from core.config import get, load_config, max_tokens_for, require_settings
+from core.errors import StepError
 from core.file_utils import (
     read_json, write_json, list_files, ensure_dirs,
+    safe_filename, text_fingerprint,
 )
 from core.api_client import (
     make_analyze_client, call_api, parse_json_response,
@@ -54,13 +56,14 @@ TYPE_ZH = {
 }
 
 # 預設優先級（config 可覆蓋）
+# 對應 SillyTavern 的 order：數字越大越優先佔用世界書預算，也越靠近對話末端
 DEFAULT_INSERTION_ORDER = {
-    "rule":     10,
-    "item":     20,
-    "faction":  30,
-    "location": 40,
-    "event":    50,
-    "other":    60,
+    "rule":     100,
+    "item":     90,
+    "faction":  80,
+    "location": 70,
+    "event":    60,
+    "other":    50,
 }
 
 # 斷點續傳的 key 格式
@@ -241,8 +244,7 @@ def generate_entry(
         model=pro_model,
         messages=messages,
         temperature=0.4,
-        max_tokens=2048,
-        timeout=120,
+        max_tokens=max_tokens_for("analyze"),
         thinking_mode=thinking_mode,
     )
 
@@ -250,70 +252,103 @@ def generate_entry(
         log.error(f"{pkey}：API 呼叫失敗")
         return None
 
-    parsed = parse_json_response(raw_content, client, pro_model)
+    parsed = parse_json_response(
+        raw_content, client, pro_model,
+        accept=lambda d: isinstance(d, dict) and "content" in d,
+    )
     if not isinstance(parsed, dict):
         log.error(f"{pkey}：JSON 解析失敗")
         return None
 
     # 基本驗證
-    if not parsed.get("content", "").strip():
+    content = str(parsed.get("content") or "").strip()
+    if not content:
         log.warning(f"{pkey}：content 為空，跳過")
         return None
 
-    # 確保 keywords 是陣列
-    kws = parsed.get("keywords", [])
-    if not isinstance(kws, list):
-        kws = raw_entry["keywords"]  # 退回使用原始 keywords
-    parsed["keywords"] = kws
+    # 沒有關鍵字的條目在 SillyTavern 永遠不會觸發，依序退回原始關鍵字、條目名稱
+    kws = parsed.get("keywords")
+    kws = [str(k).strip() for k in kws if k] if isinstance(kws, list) else []
 
-    return parsed
+    return {
+        "name":     str(parsed.get("name") or raw_entry["name"]),
+        "keywords": kws or raw_entry["keywords"] or [raw_entry["name"]],
+        "content":  content,
+        "comment":  str(parsed.get("comment") or ""),
+    }
 
 
 # ============================================================
 #  第四步：組裝 SillyTavern lorebook 格式
 # ============================================================
 
-def build_lorebook(
-    entries_by_type: dict[str, list[dict]],
-    entry_type: str,
-    novel_title: str,
-    insertion_order_map: dict[str, int],
-) -> dict:
+def _build_lorebook_entry(uid: int, entry: dict, order: int) -> dict:
     """
-    將同一 type 的條目列表組裝成完整的 SillyTavern lorebook JSON。
+    組裝單一條目。
 
-    SillyTavern lorebook 格式：
-    {
-      "name": "世界書名稱",
-      "entries": {
-        "0": { uid, key, comment, content, enabled, insertion_order, ... },
-        "1": { ... },
-        ...
-      }
-    }
+    欄位與預設值取自 SillyTavern 1.20.1 的 newWorldInfoEntryDefinition
+    （public/scripts/world-info.js）。注意這是世界書檔案的格式，
+    和角色卡內嵌 character_book 的 keys / enabled / insertion_order 不同，
+    匯入時不會互相轉換。
     """
-    type_zh      = TYPE_ZH.get(entry_type, entry_type)
-    book_name    = f"{novel_title}_{type_zh}"
-    ins_order    = insertion_order_map.get(entry_type, 100)
-
-    entries_dict = {}
-    for idx, entry in enumerate(entries_by_type):
-        entries_dict[str(idx)] = {
-            "uid":             idx,
-            "key":             entry.get("keywords", []),
-            "comment":         entry.get("comment", entry.get("name", "")),
-            "content":         entry.get("content", ""),
-            "enabled":         True,
-            "insertion_order": ins_order,
-            "selective":       False,
-            "position":        0,          # 0 = before_char（注入在角色設定前）
-            "name":            entry.get("name", ""),
-            "extensions":      {},
-        }
-
+    name    = entry["name"]
+    remark  = entry.get("comment", "")
     return {
-        "name":    book_name,
-        "entries": entries_dict,
+        "uid":            uid,
+        "key":            entry["keywords"],
+        "keysecondary":   [],
+        # comment 是編輯器裡顯示的條目標題，不會送給模型
+        "comment":        f"{name}｜{remark}" if remark and remark != name else name,
+        "content":        entry["content"],
+        "constant":       False,
+        "vectorized":     False,
+        "selective":      True,
+        "selectiveLogic": 0,        # AND_ANY
+        "addMemo":        True,     # 顯示 comment
+        "order":          order,
+        "position":       0,        # 角色設定之前
+        "disable":        False,
+        "ignoreBudget":     False,
+        "excludeRecursion": False,
+        "preventRecursion": False,
+        "matchPersonaDescription":   False,
+        "matchCharacterDescription": False,
+        "matchCharacterPersonality": False,
+        "matchCharacterDepthPrompt": False,
+        "matchScenario":             False,
+        "matchCreatorNotes":         False,
+        "delayUntilRecursion": 0,
+        "probability":     100,
+        "useProbability":  True,
+        "depth":           4,
+        "outletName":      "",
+        "group":           "",
+        "groupOverride":   False,
+        "groupWeight":     100,
+        "scanDepth":       None,
+        "caseSensitive":   None,
+        "matchWholeWords": None,
+        "useGroupScoring": None,
+        "automationId":    "",
+        "role":            0,
+        "sticky":          None,
+        "cooldown":        None,
+        "delay":           None,
+        "triggers":        [],
+        "displayIndex":    uid,
+    }
+
+
+def build_lorebook(entries: list[dict], order: int) -> dict:
+    """
+    將同一 type 的條目組裝成 SillyTavern 世界書檔案。
+    世界書名稱由檔名決定，不寫在內容裡。
+    """
+    return {
+        "entries": {
+            str(uid): _build_lorebook_entry(uid, entry, order)
+            for uid, entry in enumerate(entries)
+        }
     }
 
 
@@ -344,13 +379,10 @@ def main():
     insertion_order_map = {**DEFAULT_INSERTION_ORDER, **cfg_order}
 
     # 驗證必要設定
-    if not get("pro_api_key") or not pro_model:
-        log.error("請在 config.yaml 設定 pro_api_key 和 pro_model")
-        return
+    require_settings("pro_api_key", "pro_api_base", "pro_model")
 
     if not wb_response_dir.exists():
-        log.error(f"找不到 {wb_response_dir}，請先執行 02b_extract_worldbook.py")
-        return
+        raise StepError(f"找不到 {wb_response_dir}，請先執行步驟 02b 擷取世界書資料")
 
     client = make_analyze_client()
     worldbook_prompt = get_worldbook_prompt()
@@ -360,43 +392,49 @@ def main():
     collected = collect_raw_entries(wb_response_dir)
 
     if not collected:
-        log.error("沒有找到任何世界書條目，請確認 02b 已成功執行")
-        return
+        raise StepError("沒有找到任何世界書條目，請確認步驟 02b 已成功執行")
 
     log.success(f"收集完成：{len(collected)} 個唯一條目")
+    all_keys = set(collected)  # 篩選前的完整清單，暫時排除的類型不該丟失進度
 
     # ── 第二步：白名單篩選 ─────────────────────────────────
     if whitelist:
         log.section("第二步：白名單篩選")
         collected = apply_whitelist(collected, whitelist)
         if not collected:
-            log.warning("白名單篩選後沒有任何條目，請確認 worldbook_type_whitelist 設定")
-            return
+            raise StepError("白名單篩選後沒有任何條目，請確認 worldbook_type_whitelist 設定")
     else:
         log.info("白名單為空，處理全部 type")
 
     # ── 第三步：生成條目（含斷點續傳）─────────────────────
     log.section(f"第三步：生成世界書條目（共 {len(collected)} 個）")
 
-    tracker = ProgressTracker(progress_file)
-    tracker.clean_stale(set(collected.keys()))
-
-    pending      = tracker.pending_chunks(list(collected.keys()))
-    already_done = len(collected) - len(pending)
-
-    log.info(f"已完成：{already_done} 個（跳過）｜待處理：{len(pending)} 個")
-
-    # 讀取已生成的條目（斷點續傳時需要）
-    generated: dict[str, dict] = {}
-
-    # 先把已完成的結果從暫存讀回（如果有的話）
+    # 已生成條目的快取必須長期保留：重跑時只會生成缺少的條目，
+    # 輸出檔則由快取中的全部條目重新組成
     cache_path = wb_output_dir / "_generation_cache.json"
+    generated: dict[str, dict] = {}
     if cache_path.exists():
         try:
             generated = read_json(cache_path)
             log.debug(f"從快取讀回 {len(generated)} 個已生成條目")
-        except Exception:
-            generated = {}
+        except (OSError, ValueError) as e:
+            log.warning(f"快取讀取失敗，將重新生成全部條目：{e}")
+
+    tracker = ProgressTracker(progress_file)
+    tracker.clean_stale(all_keys)
+
+    # 原始資料有變（例如新增章節）的條目需要重新生成
+    fingerprints = {
+        pkey: text_fingerprint(json.dumps(entry, ensure_ascii=False, sort_keys=True))
+        for pkey, entry in collected.items()
+    }
+    pending = [
+        pkey for pkey, fp in fingerprints.items()
+        if pkey not in generated or not tracker.is_done(pkey, fp)
+    ]
+    already_done = len(collected) - len(pending)
+
+    log.info(f"已完成：{already_done} 個（跳過）｜待處理：{len(pending)} 個")
 
     success_count = 0
     failed_count  = 0
@@ -415,16 +453,12 @@ def main():
         )
 
         if result is not None:
-            result["_type"]  = raw_entry["type"]
-            result["_pkey"]  = pkey
-            result["name"]   = result.get("name", entry_name)
-            generated[pkey]  = result
-            tracker.mark_success(pkey)
+            generated[pkey] = result
+            # 先寫快取再標記完成，中途中斷也不會出現「已完成但沒有內容」
+            write_json(cache_path, generated)
+            tracker.mark_success(pkey, fingerprints[pkey])
             log.success(f"✓ {entry_name}")
             success_count += 1
-
-            # 每次成功都更新快取，防止中途中斷遺失進度
-            write_json(cache_path, generated)
         else:
             tracker.mark_failed(pkey, "生成失敗")
             log.warning(f"✗ {entry_name}（跳過）")
@@ -437,41 +471,33 @@ def main():
 
     # 按 type 分組
     by_type: dict[str, list[dict]] = defaultdict(list)
-    for pkey, entry in generated.items():
-        entry_type = entry.get("_type", "other")
-        by_type[entry_type].append(entry)
+    for pkey, raw_entry in collected.items():
+        if pkey in generated:
+            by_type[raw_entry["type"]].append(generated[pkey])
 
     output_files = []
     for entry_type, entries in by_type.items():
         type_zh   = TYPE_ZH.get(entry_type, entry_type)
-        filename  = f"{novel_title}_{type_zh}.json"
+        filename  = safe_filename(f"{novel_title}_{type_zh}") + ".json"
         out_path  = wb_output_dir / filename
 
         lorebook = build_lorebook(
-            entries_by_type=entries,
-            entry_type=entry_type,
-            novel_title=novel_title,
-            insertion_order_map=insertion_order_map,
+            entries=entries,
+            order=int(insertion_order_map.get(entry_type, 100)),
         )
         write_json(out_path, lorebook)
         output_files.append(filename)
         log.success(f"✓ {filename}（{len(entries)} 個條目）")
 
-    # 清理暫存快取
-    if cache_path.exists():
-        cache_path.unlink()
-        log.debug("已清除生成快取")
-
     # 統計
     log.section("世界書生成完成")
-    log.success(f"成功：{success_count} 個條目")
-    if failed_count:
-        log.warning(
-            f"失敗：{failed_count} 個條目（已跳過）\n"
-            f"  → 重跑此模組可自動補處理失敗條目"
-        )
+    log.success(f"本次生成：{success_count} 個條目｜沿用先前結果：{already_done} 個")
     log.info(f"輸出檔案：{output_files}")
     log.info(f"所有世界書已儲存至 {wb_output_dir}/")
+    if failed_count:
+        raise StepError(
+            f"{failed_count} 個條目生成失敗，重跑此步驟只會補處理失敗的條目"
+        )
 
 
 if __name__ == "__main__":

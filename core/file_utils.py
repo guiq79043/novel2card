@@ -1,6 +1,7 @@
 # core/file_utils.py
 # 統一檔案讀寫工具
 
+import hashlib
 import json
 import re
 from pathlib import Path
@@ -11,6 +12,44 @@ from pathlib import Path
 def read_text(path: str | Path, encoding: str = "utf-8") -> str:
     with open(path, "r", encoding=encoding) as f:
         return f.read()
+
+
+# 中文小說最常見的字，用來判斷哪種編碼解出來的才是正常中文
+_COMMON_CHARS = frozenset("的一是不了在人我他她有這这個个說说來来們们到道，。")
+
+
+def decode_novel(raw: bytes, encoding: str = "auto") -> tuple[str, str]:
+    """
+    將小說檔案內容解碼，回傳 (文字, 使用的編碼)。
+
+    auto：先試 UTF-8 / UTF-16（BOM），不行再比較 GB18030（含 GBK）與 Big5。
+    GB18030 和 Big5 常常都能「成功」解碼，因此以常用字數量判斷哪個才對。
+    無法解碼的零星位元組會變成 U+FFFD，由呼叫端決定是否警告。
+    """
+    if encoding and encoding.lower() != "auto":
+        text, used = raw.decode(encoding, errors="replace"), encoding
+    elif raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        text, used = raw.decode("utf-16", errors="replace"), "utf-16"
+    else:
+        try:
+            text, used = raw.decode("utf-8-sig"), "utf-8"
+        except UnicodeDecodeError:
+            candidates = [
+                (raw.decode(enc, errors="replace"), enc)
+                for enc in ("utf-8", "gb18030", "big5hkscs")
+            ]
+            text, used = max(
+                candidates,
+                key=lambda c: sum(ch in _COMMON_CHARS for ch in c[0]),
+            )
+
+    text = text.removeprefix("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+    return text, used
+
+
+def text_fingerprint(text: str) -> str:
+    """內容指紋，用於判斷檔名相同但內容是否已改變。"""
+    return hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()[:16]
 
 
 def write_text(path: str | Path, content: str, encoding: str = "utf-8"):

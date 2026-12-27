@@ -13,10 +13,11 @@
 import time
 from pathlib import Path
 
-from core.config import get, load_config
+from core.config import get, load_config, max_tokens_for, require_settings
+from core.errors import StepError
 from core.file_utils import (
     read_text, write_text, write_json,
-    list_files, ensure_dirs,
+    list_files, ensure_dirs, text_fingerprint,
 )
 from core.api_client import (
     make_extract_client, make_analyze_client,
@@ -31,6 +32,20 @@ import core.logger as log
 #  角色資料驗證
 # ============================================================
 
+def _looks_like_result(data) -> bool:
+    """JSON 搶救用：判斷解析出的片段是不是完整的擷取結果。"""
+    if isinstance(data, dict):
+        return "characters" in data
+    return (
+        isinstance(data, list) and bool(data)
+        # 世界書條目也有 name，但多了 content，不能誤認為角色
+        and all(
+            isinstance(item, dict) and "name" in item and "content" not in item
+            for item in data
+        )
+    )
+
+
 def _validate_characters(data, chunk_name: str) -> list | None:
     """
     驗證模型回傳的資料中是否包含合法的 characters 陣列。
@@ -40,7 +55,10 @@ def _validate_characters(data, chunk_name: str) -> list | None:
     # 1. {"characters": [...], "world_entries": [...]}  ← 標準格式
     # 2. [...]  ← 模型直接回傳陣列（少數情況）
     if isinstance(data, dict):
-        characters = data.get("characters", [])
+        if "characters" not in data and "world_entries" not in data:
+            log.error(f"{chunk_name}：回應中沒有 characters 欄位")
+            return None
+        characters = data.get("characters") or []
     elif isinstance(data, list):
         characters = data
         log.debug(f"{chunk_name}：模型直接回傳陣列，已自動適配")
@@ -57,16 +75,18 @@ def _validate_characters(data, chunk_name: str) -> list | None:
     for item in characters:
         if not isinstance(item, dict):
             continue
-        name = item.get("name", "").strip()
+        name = str(item.get("name") or "").strip()
         if not name:
             log.debug(f"{chunk_name}：跳過一個沒有名字的角色條目")
             continue
-        # 確保所有必要欄位存在
-        item.setdefault("aliases",       [])
-        item.setdefault("appearance",    "")
-        item.setdefault("personality",   "")
-        item.setdefault("speech_pattern","")
-        item.setdefault("background",    "")
+        item["name"] = name
+        # 確保所有必要欄位存在（模型可能省略或填 null）
+        aliases = item.get("aliases") or []
+        if isinstance(aliases, str):
+            aliases = [aliases]
+        item["aliases"] = [str(a) for a in aliases if a]
+        for field in ("appearance", "personality", "speech_pattern", "background"):
+            item[field] = item.get(field) or ""
         valid.append(item)
 
     return valid
@@ -113,8 +133,7 @@ def process_chunk(
         model=model,
         messages=messages,
         temperature=0.3,
-        max_tokens=8192,
-        timeout=300,
+        max_tokens=max_tokens_for("extract"),
         thinking_mode=thinking_mode,
     )
 
@@ -127,7 +146,9 @@ def process_chunk(
     write_text(char_raw_dir / f"{chunk_name}.txt", raw_content)
 
     # 解析 JSON（三層搶救，使用高性能模型修復）
-    parsed = parse_json_response(raw_content, analyze_client, pro_model)
+    parsed = parse_json_response(
+        raw_content, analyze_client, pro_model, accept=_looks_like_result
+    )
     if parsed is None:
         log.error(f"{chunk_name}：JSON 解析徹底失敗")
         _save_bad(chunk_name, chunk_text, "JSON 解析失敗", char_bad_dir)
@@ -184,12 +205,11 @@ def main():
     sleep_interval = float(get("api_sleep_interval", 2))
 
     # 驗證必要設定
-    if not get("api_key") or not model:
-        log.error("請在 config.yaml 設定 api_key 和 model")
-        return
-    if not get("pro_api_key") or not pro_model:
-        log.error("請在 config.yaml 設定 pro_api_key 和 pro_model（用於 JSON 修復）")
-        return
+    # pro 模型用於修復損壞的 JSON
+    require_settings(
+        "api_key", "api_base", "model",
+        "pro_api_key", "pro_api_base", "pro_model",
+    )
 
     # 建立客戶端
     extract_client = make_extract_client()
@@ -198,10 +218,11 @@ def main():
     # 找出所有 chunk 檔案
     chunk_files = list_files(chunk_dir, "*.txt")
     if not chunk_files:
-        log.error(f"在 {chunk_dir} 中找不到 chunk 檔案，請先執行 01_split_novel.py")
-        return
+        raise StepError(f"在 {chunk_dir} 中找不到 chunk 檔案，請先執行步驟 01 分割小說")
 
-    chunk_names = [f.stem for f in chunk_files]
+    chunk_texts  = {f.stem: read_text(f) for f in chunk_files}
+    chunk_names  = list(chunk_texts)
+    fingerprints = {name: text_fingerprint(text) for name, text in chunk_texts.items()}
 
     # 初始化進度追蹤
     tracker = ProgressTracker(progress_file)
@@ -210,8 +231,13 @@ def main():
     tracker.clean_stale(set(chunk_names))
 
     # 找出待處理的 chunk
-    pending = tracker.pending_chunks(chunk_names)
+    pending = tracker.pending_chunks(fingerprints)
     already_done = len(chunk_names) - len(pending)
+
+    # 移除已不存在或內容已變的舊結果，避免混進後續步驟
+    for old in list_files(char_response_dir, "*.json"):
+        if old.stem in pending or old.stem not in chunk_texts:
+            old.unlink()
 
     log.section(
         f"角色資料擷取開始\n"
@@ -224,23 +250,12 @@ def main():
         log.success("所有 chunk 已處理完畢，無需重跑")
         return
 
-    success_count = 0
-    failed_count  = 0
+    failed_count = 0
 
     for chunk_name in log.progress(pending, desc="擷取角色資料", unit="chunk"):
-        chunk_path = chunk_dir / f"{chunk_name}.txt"
-
-        try:
-            chunk_text = read_text(chunk_path)
-        except Exception as e:
-            log.error(f"{chunk_name}：讀取 chunk 失敗 → {e}")
-            tracker.mark_failed(chunk_name, f"讀取失敗：{e}")
-            failed_count += 1
-            continue
-
         ok = process_chunk(
             chunk_name=chunk_name,
-            chunk_text=chunk_text,
+            chunk_text=chunk_texts[chunk_name],
             extract_client=extract_client,
             analyze_client=analyze_client,
             model=model,
@@ -252,8 +267,7 @@ def main():
         )
 
         if ok:
-            tracker.mark_success(chunk_name)
-            success_count += 1
+            tracker.mark_success(chunk_name, fingerprints[chunk_name])
         else:
             tracker.mark_failed(chunk_name, "處理失敗，詳見 bad_chunks")
             failed_count += 1
@@ -264,13 +278,13 @@ def main():
     summary = tracker.summary()
     log.section("角色資料擷取完成")
     log.success(f"成功：{summary['success']} 個 chunk")
-    if failed_count:
-        log.warning(
-            f"失敗：{failed_count} 個 chunk\n"
-            f"  → 失敗的原文已儲存至 {char_bad_dir}/\n"
-            f"  → 修正 prompt 或手動調整後，重跑此模組即可自動補處理"
-        )
     log.info(f"結果已儲存至 {char_response_dir}/")
+    if failed_count:
+        raise StepError(
+            f"{failed_count} 個 chunk 擷取失敗，結果不完整\n"
+            f"  → 失敗的原文已儲存至 {char_bad_dir}/\n"
+            f"  → 重跑此步驟只會補處理失敗的部分"
+        )
 
 
 if __name__ == "__main__":

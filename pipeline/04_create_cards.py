@@ -10,7 +10,8 @@
 import time
 from pathlib import Path
 
-from core.config import get, load_config
+from core.config import get, load_config, max_tokens_for, require_settings
+from core.errors import StepError
 from core.file_utils import (
     read_json, write_json, list_files,
     safe_filename, ensure_dirs,
@@ -55,6 +56,10 @@ def build_chara_card_v3(data: dict, novel_title: str, creator: str) -> dict:
             # 對話範例（傳統格式）
             "mes_example": _safe_str(data.get("mes_example", "")),
 
+            # 規範要求的陣列欄位
+            "alternate_greetings":  [],
+            "group_only_greetings": [],
+
             # 補充欄位
             "creator_notes":             _safe_str(data.get("creator_notes",             "由 novel2card 自動生成")),
             "system_prompt":             _safe_str(data.get("system_prompt",             "")),
@@ -74,6 +79,8 @@ def build_chara_card_v3(data: dict, novel_title: str, creator: str) -> dict:
 def _safe_str(val) -> str:
     if val is None:
         return ""
+    if isinstance(val, list):  # 要求條列時，模型有時會回傳陣列
+        return "\n".join(str(v) for v in val)
     return str(val)
 
 
@@ -123,6 +130,8 @@ def build_draft_card(character_name: str, entries: list, novel_title: str) -> di
             "scenario":    "[草稿 - 請補完情境設定]",
             "first_mes":   "[草稿 - 請補完開場白]",
             "mes_example": "<START>\n{{user}}: [草稿 - 請補完]\n{{char}}: [草稿 - 請補完]",
+            "alternate_greetings":       [],
+            "group_only_greetings":      [],
             "creator_notes":             "此為草稿卡，由 novel2card 在生成失敗時自動建立",
             "system_prompt":             "",
             "post_history_instructions": "",
@@ -236,8 +245,7 @@ def process_single_character(
         model=pro_model,
         messages=messages,
         temperature=0.5,
-        max_tokens=4096,
-        timeout=300,
+        max_tokens=max_tokens_for("analyze"),
         thinking_mode=thinking_mode,
     )
 
@@ -245,7 +253,10 @@ def process_single_character(
         log.error(f"{character_name}：API 呼叫失敗")
         return None
 
-    parsed = parse_json_response(raw_content, client, pro_model)
+    parsed = parse_json_response(
+        raw_content, client, pro_model,
+        accept=lambda d: isinstance(d, dict) and "description" in d,
+    )
     if parsed is None:
         log.error(f"{character_name}：JSON 解析徹底失敗")
         return None
@@ -279,12 +290,7 @@ def main():
         thinking_mode = False
 
     # 驗證必要設定
-    if not get("pro_api_key"):
-        log.error("找不到 pro_api_key，請在 config.yaml 中設定")
-        return
-    if not pro_model:
-        log.error("找不到 pro_model，請在 config.yaml 中設定")
-        return
+    require_settings("pro_api_key", "pro_api_base", "pro_model")
 
     client = make_analyze_client()
 
@@ -295,8 +301,7 @@ def main():
     ]
 
     if not role_files:
-        log.error(f"在 {role_dir} 中找不到角色 JSON 檔案，請先執行步驟 03")
-        return
+        raise StepError(f"在 {role_dir} 中找不到角色 JSON 檔案，請先執行步驟 03")
 
     log.section(f"角色卡生成開始｜共 {len(role_files)} 個角色")
 
@@ -345,6 +350,7 @@ def main():
 
         if card is not None:
             write_json(card_path, card)
+            draft_path.unlink(missing_ok=True)  # 先前失敗留下的草稿已不需要
             log.success(f"✓ {card['data']['name']} → {card_path.name}")
             success_count += 1
         else:
@@ -367,6 +373,8 @@ def main():
         )
     if error_count:
         log.error(f"錯誤：{error_count} 個（請查看日誌）")
+    if (draft_count or error_count) and not (success_count or skip_count):
+        raise StepError("沒有任何角色卡生成成功")
 
 
 if __name__ == "__main__":

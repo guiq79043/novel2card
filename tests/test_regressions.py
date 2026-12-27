@@ -1,0 +1,316 @@
+# 回歸測試：用本機假 API 伺服器跑真實流程，不需要網路或 API key。
+#   python -m unittest discover tests
+
+import importlib
+import json
+import os
+import shutil
+import sys
+import tempfile
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+import yaml
+
+import core.api_client as api
+import core.config as config
+from core.errors import StepError
+from core.file_utils import decode_novel, read_json
+
+split      = importlib.import_module("pipeline.01_split_novel")
+characters = importlib.import_module("pipeline.02a_extract_characters")
+worldbook  = importlib.import_module("pipeline.02b_extract_worldbook")
+merge      = importlib.import_module("pipeline.03_merge_roles")
+cards      = importlib.import_module("pipeline.04_create_cards")
+make_book  = importlib.import_module("pipeline.05_create_worldbook")
+
+
+class FakeAPI(BaseHTTPRequestHandler):
+    """reply(body) 回傳 (文字, finish_reason) 或 (HTTP 狀態碼, 錯誤訊息)"""
+    reply = None
+    requests: list = []
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        FakeAPI.requests.append(body)
+        first, second = FakeAPI.reply(body)
+        if isinstance(first, int):
+            data = json.dumps({"error": {"message": second}}).encode()
+            self.send_response(first)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        try:
+            for i in range(0, len(first), 50):
+                self._event({"content": first[i:i + 50]}, None)
+            self._event({}, second)
+            self.wfile.write(b"data: [DONE]\n\n")
+        except (BrokenPipeError, ConnectionResetError):
+            pass  # 客戶端提前中斷
+
+    def _event(self, delta, finish):
+        chunk = {
+            "id": "x", "object": "chat.completion.chunk", "created": 0, "model": "m",
+            "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
+        }
+        self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
+
+    def log_message(self, *args):
+        pass
+
+
+def ok(data):
+    return json.dumps(data, ensure_ascii=False), "stop"
+
+
+def user_text(body):
+    return body["messages"][-1]["content"]
+
+
+class PipelineCase(unittest.TestCase):
+    def setUp(self):
+        self.server = HTTPServer(("127.0.0.1", 0), FakeAPI)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.dir = tempfile.mkdtemp()
+        self.old_cwd = os.getcwd()
+        os.chdir(self.dir)
+        shutil.copy(ROOT / "config.example.yaml", self.dir)
+        FakeAPI.requests = []
+        api._no_temperature.clear()
+        self.sleep, api.time.sleep = api.time.sleep, lambda s: None
+        base = f"http://127.0.0.1:{self.server.server_port}/v1"
+        self.configure(
+            api_key="k", api_base=base, model="cheap",
+            pro_api_key="k", pro_api_base=base, pro_model="pro",
+            novel_title="測試", debug_mode=False,
+        )
+
+    def tearDown(self):
+        api.time.sleep = self.sleep
+        self.server.shutdown()
+        self.server.server_close()
+        os.chdir(self.old_cwd)
+        shutil.rmtree(self.dir)
+
+    def configure(self, **values):
+        config.set_config_path("config.yaml")
+        cfg = {**config.load_config(), **values}
+        Path("config.yaml").write_text(yaml.dump(cfg, allow_unicode=True), encoding="utf-8")
+        config.set_config_path("config.yaml")
+
+    def call(self, **kw):
+        return api.call_api(api.make_extract_client(), "cheap", [{"role": "user", "content": "hi"}], **kw)
+
+    # ---------- API ----------
+
+    def test_max_tokens_omitted_by_default_and_configurable(self):
+        FakeAPI.reply = lambda b: ("好", "stop")
+        self.assertEqual(self.call(max_tokens=config.max_tokens_for("extract")), "好")
+        self.assertNotIn("max_tokens", FakeAPI.requests[-1])
+        self.configure(extract_max_tokens=1234)
+        self.call(max_tokens=config.max_tokens_for("extract"))
+        self.assertEqual(FakeAPI.requests[-1]["max_tokens"], 1234)
+
+    def test_truncated_output_is_rejected_without_retry(self):
+        FakeAPI.reply = lambda b: ('{"characters": [', "length")
+        self.assertIsNone(self.call())
+        self.assertEqual(len(FakeAPI.requests), 1)
+
+    def test_empty_output_is_retried(self):
+        FakeAPI.reply = lambda b: ("", "stop") if len(FakeAPI.requests) == 1 else ("好", "stop")
+        self.assertEqual(self.call(), "好")
+
+    def test_looping_output_is_aborted(self):
+        FakeAPI.reply = lambda b: ("正常開頭" + "我不知道我在說什麼。" * 5000, "stop")
+        self.assertIsNone(self.call())
+        long_text = "".join(f"第{i}句話都不一樣。" for i in range(3000))
+        FakeAPI.reply = lambda b: (long_text, "stop")
+        self.assertEqual(self.call(), long_text)
+
+    def test_model_without_temperature_support(self):
+        FakeAPI.reply = lambda b: (400, "temperature is not supported") if "temperature" in b else ("好", "stop")
+        self.assertEqual(self.call(), "好")
+        self.call()
+        self.assertEqual(len(FakeAPI.requests), 3)  # 第二次呼叫不再試 temperature
+
+    def test_json_rescue_keeps_whole_object(self):
+        card = {"description": "x", "tags": ["a", "b"]}
+        accept = lambda d: isinstance(d, dict) and "description" in d
+        raw = "好的[注意]，以下是角色卡：\n" + json.dumps(card) + "\n希望有幫助 {笑}"
+        self.assertEqual(api.parse_json_response(raw, None, "pro", accept), card)
+
+    def test_json_rescue_does_not_return_inner_fragment(self):
+        FakeAPI.reply = lambda b: ("修不好", "stop")
+        accept = lambda d: isinstance(d, dict) and "description" in d
+        broken = '{"description": "壞"掉", "tags": ["a", "b"]}'
+        self.assertIsNone(api.parse_json_response(broken, api.make_analyze_client(), "pro", accept))
+
+    # ---------- 編碼 ----------
+
+    def test_novel_encodings(self):
+        simplified  = "第一章\n他说这是我的书，她不在家。\n" * 20
+        traditional = "第一章\n他說這是我的書，她不在家。\n" * 20
+        for text, enc in [
+            (simplified, "utf-8"), (simplified, "utf-8-sig"), (simplified, "utf-16"),
+            (simplified, "gbk"), (simplified, "gb18030"), (traditional, "big5"),
+        ]:
+            with self.subTest(enc=enc):
+                self.assertEqual(decode_novel(text.replace("\n", "\r\n").encode(enc))[0], text)
+        # 有一個壞位元組的 UTF-8 不應被誤判成其他編碼
+        self.assertEqual(decode_novel(simplified.encode() + b"\xff")[1], "utf-8")
+
+    # ---------- 設定 ----------
+
+    def test_config_created_from_example_and_placeholder_rejected(self):
+        Path("config.yaml").unlink()
+        config.set_config_path("config.yaml")
+        with self.assertRaises(StepError):
+            config.require_settings("api_key")
+        self.assertTrue(Path("config.yaml").exists())
+
+    # ---------- 換小說 ----------
+
+    def write_and_split(self, text):
+        Path("a.txt").write_text(text, encoding="utf-8")
+        split.main()
+
+    def test_new_novel_is_processed_and_old_data_archived(self):
+        FakeAPI.reply = lambda b: ok({"characters": [
+            {"name": "新" if "新小說" in user_text(b) else "舊", "aliases": None}]})
+        self.write_and_split("舊小說內容")
+        characters.main()
+        Path("data/cards").mkdir(parents=True)
+        Path("data/cards/舊.json").write_text("{}")
+
+        self.write_and_split("新小說內容")
+        characters.main()
+        names = [c["name"] for f in Path("data/responses/characters").glob("*.json")
+                 for c in read_json(f)["characters"]]
+        self.assertEqual(names, ["新"])
+        self.assertFalse(Path("data/cards/舊.json").exists())
+        self.assertEqual(len(list(Path("data/archive").glob("*/card_output/舊.json"))), 1)
+
+    def test_appended_chapters_only_process_new_chunks(self):
+        self.configure(max_chunk_chars=30)
+        FakeAPI.reply = lambda b: ok({"characters": []})
+        chapters = [f"第{i}章\n{'字' * 20}{i}\n" for i in range(1, 5)]
+        self.write_and_split("".join(chapters[:3]))
+        characters.main()
+        before = len(FakeAPI.requests)
+        self.write_and_split("".join(chapters))
+        characters.main()
+        self.assertEqual((before, len(FakeAPI.requests)), (3, 4))
+        self.assertFalse(Path("data/archive").exists())
+
+    def test_failed_chunk_fails_the_step(self):
+        FakeAPI.reply = lambda b: (401, "bad key")
+        self.write_and_split("內容")
+        with self.assertRaises(StepError):
+            characters.main()
+        with self.assertRaises(StepError):
+            Path("a.txt").unlink()
+            split.main()
+
+    # ---------- 別名 ----------
+
+    def write_roles(self, counts):
+        d = Path("data/responses/characters")
+        d.mkdir(parents=True, exist_ok=True)
+        chars = [{"name": n} for n, c in counts.items() for _ in range(c)]
+        (d / "chunk_001.json").write_text(json.dumps({"chunk": "chunk_001", "characters": chars}))
+
+    def test_threshold_applies_after_alias_merge(self):
+        self.configure(minor_role_threshold=3)
+        self.write_roles({"林夜": 2, "夜哥": 2, "路人": 1})
+        FakeAPI.reply = lambda b: ok([
+            {"canonical": "林夜", "aliases": ["夜哥", "不存在的名字"]}, {"canonical": "路人", "aliases": []}])
+        merge.main()
+        self.assertEqual(len(read_json("data/roles_json/林夜.json")), 4)
+        self.assertEqual([f.stem for f in Path("data/roles_json_minor").glob("*")], ["路人"])
+
+        # 判斷結果改變後重跑，不殘留上一次的檔案
+        FakeAPI.reply = lambda b: ok([{"canonical": "夜哥", "aliases": ["林夜"]}])
+        merge.main()
+        self.assertFalse(Path("data/roles_json/林夜.json").exists())
+
+    def test_alias_merge_across_batches(self):
+        self.configure(alias_merge_batch_size=2, minor_role_threshold=0)
+        self.write_roles({"林夜": 5, "蘇晴": 4, "老王": 2, "夜哥": 1})
+
+        def reply(b):
+            names = [l[2:] for l in user_text(b).splitlines() if l.startswith("- ")]
+            pair = "林夜" in names and "夜哥" in names
+            return ok([{"canonical": n, "aliases": ["夜哥"] if pair and n == "林夜" else []}
+                       for n in names if not (pair and n == "夜哥")])
+        FakeAPI.reply = reply
+        merge.main()
+        self.assertEqual(set(read_json("data/roles_json/character_stats.json")), {"林夜", "蘇晴", "老王"})
+
+    # ---------- 角色卡 ----------
+
+    def test_card_with_leading_text(self):
+        Path("data/roles_json").mkdir(parents=True)
+        Path("data/roles_json/林夜.json").write_text('[{"name": "林夜", "aliases": []}]')
+        FakeAPI.reply = lambda b: ("以下是角色卡：\n" + ok({
+            "name": "林夜", "description": "d", "personality": ["冷靜", "毒舌"], "scenario": "s",
+            "first_mes": "f", "mes_example": "m", "tags": ["x"]})[0], "stop")
+        cards.main()
+        card = read_json("data/cards/林夜.json")["data"]
+        self.assertEqual(card["personality"], "冷靜\n毒舌")
+        self.assertIn("x", card["tags"])
+
+    # ---------- 世界書 ----------
+
+    def write_entries(self, *entries):
+        d = Path("data/responses/worldbook")
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "chunk_001.json").write_text(json.dumps({"chunk": "chunk_001", "world_entries": [
+            {"type": t, "name": n, "keywords": [], "content": "x"} for t, n in entries]}))
+
+    def book(self, zh):
+        return read_json(f"data/worldbook/測試_{zh}.json")["entries"]
+
+    def test_worldbook_rerun_keeps_finished_entries(self):
+        self.write_entries(("location", "A"), ("location", "B"), ("location", "C"), ("rule", "R"))
+        self.configure(retry_limit=1)
+
+        def reply(b, fail):
+            name = user_text(b).split("條目名稱：")[1].split("\n")[0]
+            return (500, "boom") if name in fail else ok({"name": name, "keywords": [], "content": "內容"})
+        FakeAPI.reply = lambda b: reply(b, {"C"})
+        with self.assertRaises(StepError):
+            make_book.main()
+        count = len(FakeAPI.requests)
+        FakeAPI.reply = lambda b: reply(b, set())
+        make_book.main()
+        self.assertEqual(len(FakeAPI.requests), count + 1)
+        make_book.main()  # 全部完成後再跑一次，不呼叫 API 也不清空輸出
+        self.assertEqual(len(FakeAPI.requests), count + 1)
+
+        entries = self.book("地點")
+        self.assertEqual([e["key"] for e in entries.values()], [["A"], ["B"], ["C"]])
+        # SillyTavern 使用的欄位；order 越大越優先
+        self.assertNotIn("insertion_order", entries["0"])
+        self.assertIs(entries["0"]["disable"], False)
+        self.assertGreater(self.book("規則")["0"]["order"], entries["0"]["order"])
+
+    def test_minimal_template_still_extracts_worldbook(self):
+        self.configure(extract_template="minimal")
+        FakeAPI.reply = lambda b: ok({"world_entries": []})
+        self.write_and_split("內容")
+        worldbook.main()
+        self.assertIn('"type": "location', user_text(FakeAPI.requests[0]))
+
+
+if __name__ == "__main__":
+    unittest.main()

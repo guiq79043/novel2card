@@ -234,6 +234,8 @@ def run_step(step_key: str) -> bool:
     print(bold(f"  執行：{name}"))
     print(bold(f"{'─'*54}"))
 
+    # 這個類別要在下面清除模組快取後才能載入，否則會和步驟拋出的不是同一個
+    StepError = ()
     try:
         # 每次執行前強制清除 config 快取，確保讀到最新的 config.yaml
         # 不清除的話，同一個 Python 進程內修改 config.yaml 不會生效
@@ -245,6 +247,8 @@ def run_step(step_key: str) -> bool:
             if _mod_name.startswith("core.") or _mod_name.startswith("pipeline."):
                 del _sys.modules[_mod_name]
 
+        from core.errors import StepError
+
         # 處理模組名稱含數字前綴的情況（如 pipeline.01_split_novel）
         mod = importlib.import_module(module_path)
         mod.main()
@@ -254,6 +258,10 @@ def run_step(step_key: str) -> bool:
     except KeyboardInterrupt:
         print()
         print(yellow(f"  ⚠️  {name} 被使用者中斷"))
+        return False
+    except StepError as e:
+        print()
+        print(red(f"  ❌ {name} 未完成：{e}"))
         return False
     except Exception as e:
         print()
@@ -284,7 +292,7 @@ def run_steps(step_keys: list[str]):
                     yellow(f"  步驟失敗，是否繼續執行剩餘步驟？[y/n]："),
                     ["y", "n"],
                 )
-                if ans == "n":
+                if ans != "y":
                     print(yellow("  已中止流程"))
                     break
 
@@ -421,14 +429,21 @@ def _ask_multiselect(prompt: str, options: dict, default: list) -> list:
     return [k for k in keys if k in selected]
 
 
+# 舊版 config.yaml 中已無作用的欄位，重新設定時移除
+_LEGACY_KEYS = ("worldbook_name", "thinking_budget", "worldbook_raw_dir")
+
+
 def run_setup():
     """從零開始引導設定 config.yaml 的所有主要選項"""
     import yaml
+    from core.config import ensure_config_file
 
     config_path = Path("config.yaml")
-    if not config_path.exists():
+    try:
+        ensure_config_file()
+    except FileNotFoundError as e:
         print()
-        print(red("  找不到 config.yaml，請確認檔案存在"))
+        print(red(f"  {e}"))
         pause()
         return
 
@@ -535,8 +550,8 @@ def run_setup():
     cfg["worldbook_type_whitelist"] = wb_whitelist
 
     cfg["worldbook_insertion_order"] = {
-        "rule": 10, "item": 20, "faction": 30,
-        "location": 40, "event": 50, "other": 60,
+        "rule": 100, "item": 90, "faction": 80,
+        "location": 70, "event": 60, "other": 50,
     }
 
     # ── [8/8] 其他設定 ─────────────────────────────────────
@@ -550,8 +565,13 @@ def run_setup():
         "強制重新生成已存在的角色卡（修改模板後想刷新全部時開啟）", False
     )
     cfg["card_creator"]  = _ask_input("角色卡 creator 欄位", "novel2card")
-    cfg["worldbook_name"] = _ask_input("世界書名稱（留空自動使用小說名稱）", "")
     cfg["retry_limit"]   = _ask_int("API 失敗最大重試次數", 3, 1, 10)
+
+    print()
+    print(dim("  輸出 token 上限：0 = 不限制，使用模型自己的上限"))
+    print(dim("  若執行時提示「輸出被截斷」，代表 API 預設值偏低，請改填模型支援的最大值"))
+    cfg["extract_max_tokens"] = _ask_int("性價比模型輸出上限", 0, 0, 10000000)
+    cfg["analyze_max_tokens"] = _ask_int("高性能模型輸出上限", 0, 0, 10000000)
 
     # Think 模式：直接設 auto，進階用戶自己改
     cfg["extract_thinking_mode"] = "auto"
@@ -576,6 +596,7 @@ def run_setup():
         ("性價比模型",       f"{cfg['model']}  （{cfg['api_base']}）"),
         ("高性能模型",       f"{cfg['pro_model']}  （{cfg['pro_api_base']}）"),
         ("每段最大字元",      str(cfg["max_chunk_chars"])),
+        ("輸出上限",         f"擷取 {cfg['extract_max_tokens'] or '模型上限'}／生成 {cfg['analyze_max_tokens'] or '模型上限'}"),
         ("擷取模板",         cfg["extract_template"]),
         ("角色卡模板",       cfg["card_template"]),
         ("世界書模板",       cfg["worldbook_template"]),
@@ -598,22 +619,12 @@ def run_setup():
         return
 
     # ── 寫入 config.yaml ───────────────────────────────────
-    # 讀取原始 config 保留路徑設定區塊，只覆蓋用戶設定的部分
-    with open(config_path, "r", encoding="utf-8") as f:
-        original = yaml.safe_load(f)
-
-    # 保留路徑設定（不在引導中修改）
-    path_keys = [
-        "chunk_output_dir", "mapping_file",
-        "char_response_dir", "char_raw_dir", "char_bad_dir", "char_progress_file",
-        "wb_response_dir", "wb_raw_dir", "wb_bad_dir", "wb_progress_file",
-        "wb_gen_progress_file", "role_output_dir", "minor_role_dir",
-        "worldbook_raw_dir", "card_output_dir", "draft_card_dir",
-        "worldbook_output_dir", "log_file",
-    ]
-    for k in path_keys:
-        if k in original:
-            cfg[k] = original[k]
+    # 引導沒問到的設定（路徑、chapter_regex 等）沿用原值
+    with open(config_path, "r", encoding="utf-8-sig") as f:
+        original = yaml.safe_load(f) or {}
+    cfg = {**original, **cfg}
+    for k in _LEGACY_KEYS:
+        cfg.pop(k, None)
 
     # 寫入（保留原始檔案的注釋是做不到的，直接用程式生成乾淨版本）
     with open(config_path, "w", encoding="utf-8") as f:
@@ -621,7 +632,7 @@ def run_setup():
 
     print()
     print(green("  ✅ config.yaml 已寫入"))
-    print(dim("  注意：原始檔案的注釋已被清除，如需找回請參考備份或 README"))
+    print(dim("  注意：config.yaml 的註解已被清除，各欄位說明請看 config.example.yaml"))
     print(dim("  若需要修改 global_hint 為多行內容，請直接編輯 config.yaml"))
 
     # 建立資料目錄
@@ -629,7 +640,7 @@ def run_setup():
         "data/chunks", "data/responses/characters", "data/responses/worldbook",
         "data/raw_responses/characters", "data/raw_responses/worldbook",
         "data/bad_chunks/characters", "data/bad_chunks/worldbook",
-        "data/roles_json", "data/roles_json_minor", "data/worldbook_raw",
+        "data/roles_json", "data/roles_json_minor",
         "data/cards", "data/cards_draft", "data/worldbook", "data/logs",
     ]
     for d in dirs:
@@ -672,36 +683,26 @@ def run_init():
         pause()
         return
 
-    # 2. 小說檔案檢查
+    # 2. config.yaml 檢查與引導
+    from core.config import ensure_config_file, is_unset
     print()
-    print(cyan("  [2/4] 小說檔案"))
-    novel_path = Path("a.txt")
-    if novel_path.exists():
-        size = novel_path.stat().st_size
-        print(green(f"    ✅ a.txt 存在（{size:,} bytes）"))
-    else:
-        print(yellow("    ⚠️  找不到 a.txt"))
-        print(dim("       請將小說文字檔命名為 a.txt 放在此目錄，"))
-        print(dim("       或在 config.yaml 的 input_file 設定其他路徑"))
-
-    # 3. config.yaml 檢查與引導
-    print()
-    print(cyan("  [3/4] config.yaml 設定"))
-    config_path = Path("config.yaml")
-    if not config_path.exists():
-        print(red("    ❌ config.yaml 不存在"))
-        print(dim("       請確認 config.yaml 與 run_all.py 在同一目錄"))
+    print(cyan("  [2/4] config.yaml 設定"))
+    try:
+        if ensure_config_file():
+            print(green("    ✅ 已從 config.example.yaml 建立 config.yaml"))
+        else:
+            print(green("    ✅ config.yaml 存在"))
+    except FileNotFoundError as e:
+        print(red(f"    ❌ {e}"))
         pause()
         return
 
-    print(green("    ✅ config.yaml 存在"))
+    import yaml
+    with open("config.yaml", "r", encoding="utf-8-sig") as f:
+        cfg = yaml.safe_load(f) or {}
+
     print()
     print(dim("    以下設定需要填入才能正常運作："))
-
-    import yaml
-    with open(config_path, "r", encoding="utf-8") as f:
-        cfg = yaml.safe_load(f)
-
     fields = [
         ("api_key",      "性價比模型 API Key（擷取用）"),
         ("api_base",     "性價比模型 API Base URL"),
@@ -709,27 +710,50 @@ def run_init():
         ("pro_api_key",  "高性能模型 API Key（生成用）"),
         ("pro_api_base", "高性能模型 API Base URL"),
         ("pro_model",    "高性能模型名稱"),
-        ("novel_title",  "小說名稱"),
     ]
 
-    placeholder_values = {"your_api_key_here", "your_pro_api_key_here",
-                          "your_model_name_here", "your_pro_model_name_here"}
     all_ok = True
     for key, label in fields:
-        val = cfg.get(key, "")
-        if not val or str(val) in placeholder_values:
+        val = cfg.get(key)
+        if is_unset(val):
             print(yellow(f"    ⚠️  {key}（{label}）尚未設定"))
             all_ok = False
         else:
-            # API key 只顯示前後幾碼
             display = str(val)
-            if "key" in key.lower() and len(display) > 8:
-                display = display[:4] + "****" + display[-4:]
+            if key.endswith("api_key"):
+                # 只顯示前後幾碼，太短的完全遮蔽
+                display = display[:4] + "****" + display[-4:] if len(display) > 12 else "****"
             print(green(f"    ✅ {key} = {display}"))
+    if cfg.get("novel_title") in (None, "", "未命名小說"):
+        print(dim("    ·  novel_title 尚未設定，會使用「未命名小說」（不影響執行）"))
 
     if not all_ok:
         print()
-        print(dim("    請用文字編輯器開啟 config.yaml 填入上述設定"))
+        print(dim("    請用 [s] 從零開始設定，或用文字編輯器開啟 config.yaml 填入"))
+
+    # 3. 小說檔案檢查
+    print()
+    print(cyan("  [3/4] 小說檔案"))
+    novel_path = Path(cfg.get("input_file") or "a.txt")
+    if novel_path.is_file():
+        from core.file_utils import decode_novel
+        raw = novel_path.read_bytes()
+        try:
+            text, encoding = decode_novel(raw, cfg.get("input_encoding") or "auto")
+        except LookupError:
+            print(red(f"    ❌ input_encoding「{cfg['input_encoding']}」不是有效的編碼名稱"))
+            all_ok = False
+        else:
+            print(green(f"    ✅ {novel_path} 存在（{len(raw):,} bytes，{len(text):,} 字，{encoding}）"))
+            print(dim(f"       開頭：{' '.join(text[:200].split())[:40]}"))
+            if not text.strip():
+                print(yellow("    ⚠️  檔案是空的"))
+                all_ok = False
+    else:
+        print(yellow(f"    ⚠️  找不到 {novel_path}"))
+        print(dim("       請將小說文字檔命名為 a.txt 放在此目錄，"))
+        print(dim("       或在 config.yaml 的 input_file 設定其他路徑"))
+        all_ok = False
 
     # 4. 資料目錄預建
     print()
@@ -744,7 +768,6 @@ def run_init():
         "data/bad_chunks/worldbook",
         "data/roles_json",
         "data/roles_json_minor",
-        "data/worldbook_raw",
         "data/cards",
         "data/cards_draft",
         "data/worldbook",
@@ -758,7 +781,7 @@ def run_init():
     if all_ok:
         print(green("  初始化完成，可以開始使用！"))
     else:
-        print(yellow("  請填寫 config.yaml 中標示 ⚠️ 的設定後再開始使用"))
+        print(yellow("  請處理上面標示 ⚠️ 或 ❌ 的項目後再開始使用"))
 
     pause()
 

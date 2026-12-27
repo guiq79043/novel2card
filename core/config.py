@@ -1,8 +1,16 @@
 # core/config.py
 # 統一設定載入模組
+#
+# config.yaml 含有 API key，不納入 git；
+# 第一次執行時會自動從 config.example.yaml 複製一份。
 
+import shutil
 import yaml
 from pathlib import Path
+
+from core.errors import StepError
+
+EXAMPLE_NAME = "config.example.yaml"
 
 _config_cache: dict | None = None
 _config_path: str = "config.yaml"
@@ -15,6 +23,21 @@ def set_config_path(path: str):
     _config_cache = None  # 清除快取，強制重新載入
 
 
+def ensure_config_file() -> bool:
+    """config.yaml 不存在時從範本建立。回傳 True 代表這次新建了檔案。"""
+    path = Path(_config_path)
+    if path.exists():
+        return False
+    example = path.parent / EXAMPLE_NAME
+    if not example.exists():
+        raise FileNotFoundError(
+            f"找不到設定檔 {_config_path}，也找不到範本 {EXAMPLE_NAME}\n"
+            "請確認是在專案目錄下執行。"
+        )
+    shutil.copyfile(example, path)
+    return True
+
+
 def load_config(force_reload: bool = False) -> dict:
     """
     載入並快取 config.yaml。
@@ -23,17 +46,38 @@ def load_config(force_reload: bool = False) -> dict:
     """
     global _config_cache
     if _config_cache is None or force_reload:
-        path = Path(_config_path)
-        if not path.exists():
-            raise FileNotFoundError(
-                f"找不到設定檔：{_config_path}\n"
-                "請確認 config.yaml 存在於執行目錄中。"
-            )
-        with open(path, "r", encoding="utf-8") as f:
-            _config_cache = yaml.safe_load(f)
+        ensure_config_file()
+        with open(_config_path, "r", encoding="utf-8-sig") as f:
+            _config_cache = yaml.safe_load(f) or {}
     return _config_cache
 
 
 def get(key: str, default=None):
     """快捷取得單一設定值"""
     return load_config().get(key, default)
+
+
+def is_unset(value) -> bool:
+    """空值，或仍是範本裡的佔位文字（「填入你的…」「your_…_here」）"""
+    text = str(value or "").strip()
+    return (
+        not text
+        or text.startswith("填入")
+        or (text.startswith("your_") and text.endswith("_here"))
+    )
+
+
+def require_settings(*keys: str):
+    """確認必要設定都已填寫，否則中止步驟。"""
+    missing = [k for k in keys if is_unset(get(k))]
+    if missing:
+        raise StepError(f"請先在 config.yaml 填寫：{'、'.join(missing)}")
+
+
+def max_tokens_for(role: str) -> int | None:
+    """
+    取得輸出 token 上限。role 為 "extract" 或 "analyze"。
+    回傳 None 代表請求中不帶 max_tokens，由 API 使用模型自己的上限。
+    """
+    value = int(get(f"{role}_max_tokens", 0) or 0)
+    return value if value > 0 else None

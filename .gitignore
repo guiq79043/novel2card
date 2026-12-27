@@ -1,0 +1,9 @@
+# 含 API key，絕對不要提交（範本是 config.example.yaml）
+config.yaml
+
+# 小說原文與產生的資料
+/a.txt
+/data/
+
+__pycache__/
+*.pyc

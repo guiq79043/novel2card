@@ -15,10 +15,11 @@
 import time
 from pathlib import Path
 
-from core.config import get, load_config
+from core.config import get, load_config, max_tokens_for, require_settings
+from core.errors import StepError
 from core.file_utils import (
     read_text, write_text, write_json,
-    list_files, ensure_dirs,
+    list_files, ensure_dirs, text_fingerprint,
 )
 from core.api_client import (
     make_extract_client, make_analyze_client,
@@ -36,13 +37,26 @@ _VALID_TYPES = {"location", "event", "faction", "rule", "item", "other"}
 #  世界書資料驗證
 # ============================================================
 
+def _looks_like_result(data) -> bool:
+    """JSON 搶救用：判斷解析出的片段是不是完整的擷取結果。"""
+    if isinstance(data, dict):
+        return "world_entries" in data
+    return (
+        isinstance(data, list) and bool(data)
+        and all(isinstance(item, dict) and "name" in item and "content" in item for item in data)
+    )
+
+
 def _validate_world_entries(data, chunk_name: str) -> list | None:
     """
     驗證並清理模型回傳的 world_entries 資料。
     回傳清理後的 list，或 None（資料無效）。
     """
     if isinstance(data, dict):
-        entries = data.get("world_entries", [])
+        if "world_entries" not in data and "characters" not in data:
+            log.error(f"{chunk_name}：回應中沒有 world_entries 欄位")
+            return None
+        entries = data.get("world_entries") or []
     elif isinstance(data, list):
         # 模型直接回傳陣列（少數情況）
         entries = data
@@ -60,12 +74,12 @@ def _validate_world_entries(data, chunk_name: str) -> list | None:
         if not isinstance(item, dict):
             continue
 
-        name = item.get("name", "").strip()
+        name = str(item.get("name") or "").strip()
         if not name:
             log.debug(f"{chunk_name}：跳過一個沒有名稱的世界書條目")
             continue
 
-        content = item.get("content", "").strip()
+        content = str(item.get("content") or "").strip()
         if not content:
             log.debug(f"{chunk_name}：條目「{name}」缺少 content，跳過")
             continue
@@ -82,6 +96,7 @@ def _validate_world_entries(data, chunk_name: str) -> list | None:
             keywords = [keywords]
         elif not isinstance(keywords, list):
             keywords = []
+        keywords = [str(k) for k in keywords if k]
 
         valid.append({
             "type":     entry_type,
@@ -115,7 +130,7 @@ def process_chunk(
     """
     # 世界書擷取使用相同的 extract prompt，
     # 但 system prompt 強調重點在 world_entries
-    prompt = get_extract_prompt()
+    prompt = get_extract_prompt(for_worldbook=True)
     messages = [
         {
             "role": "system",
@@ -138,8 +153,7 @@ def process_chunk(
         model=model,
         messages=messages,
         temperature=0.3,
-        max_tokens=8192,
-        timeout=300,
+        max_tokens=max_tokens_for("extract"),
         thinking_mode=thinking_mode,
     )
 
@@ -152,7 +166,9 @@ def process_chunk(
     write_text(wb_raw_dir / f"{chunk_name}.txt", raw_content)
 
     # 解析 JSON
-    parsed = parse_json_response(raw_content, analyze_client, pro_model)
+    parsed = parse_json_response(
+        raw_content, analyze_client, pro_model, accept=_looks_like_result
+    )
     if parsed is None:
         log.error(f"{chunk_name}：JSON 解析徹底失敗")
         _save_bad(chunk_name, chunk_text, "JSON 解析失敗", wb_bad_dir)
@@ -208,12 +224,11 @@ def main():
     sleep_interval = float(get("api_sleep_interval", 2))
 
     # 驗證必要設定
-    if not get("api_key") or not model:
-        log.error("請在 config.yaml 設定 api_key 和 model")
-        return
-    if not get("pro_api_key") or not pro_model:
-        log.error("請在 config.yaml 設定 pro_api_key 和 pro_model（用於 JSON 修復）")
-        return
+    # pro 模型用於修復損壞的 JSON
+    require_settings(
+        "api_key", "api_base", "model",
+        "pro_api_key", "pro_api_base", "pro_model",
+    )
 
     # 建立客戶端
     extract_client = make_extract_client()
@@ -222,10 +237,11 @@ def main():
     # 找出所有 chunk 檔案
     chunk_files = list_files(chunk_dir, "*.txt")
     if not chunk_files:
-        log.error(f"在 {chunk_dir} 中找不到 chunk 檔案，請先執行 01_split_novel.py")
-        return
+        raise StepError(f"在 {chunk_dir} 中找不到 chunk 檔案，請先執行步驟 01 分割小說")
 
-    chunk_names = [f.stem for f in chunk_files]
+    chunk_texts  = {f.stem: read_text(f) for f in chunk_files}
+    chunk_names  = list(chunk_texts)
+    fingerprints = {name: text_fingerprint(text) for name, text in chunk_texts.items()}
 
     # 初始化進度追蹤（獨立於 02a）
     tracker = ProgressTracker(progress_file)
@@ -234,8 +250,13 @@ def main():
     tracker.clean_stale(set(chunk_names))
 
     # 找出待處理的 chunk
-    pending      = tracker.pending_chunks(chunk_names)
+    pending      = tracker.pending_chunks(fingerprints)
     already_done = len(chunk_names) - len(pending)
+
+    # 移除已不存在或內容已變的舊結果，避免混進後續步驟
+    for old in list_files(wb_response_dir, "*.json"):
+        if old.stem in pending or old.stem not in chunk_texts:
+            old.unlink()
 
     log.section(
         f"世界書資料擷取開始\n"
@@ -248,23 +269,12 @@ def main():
         log.success("所有 chunk 已處理完畢，無需重跑")
         return
 
-    success_count = 0
-    failed_count  = 0
+    failed_count = 0
 
     for chunk_name in log.progress(pending, desc="擷取世界書資料", unit="chunk"):
-        chunk_path = chunk_dir / f"{chunk_name}.txt"
-
-        try:
-            chunk_text = read_text(chunk_path)
-        except Exception as e:
-            log.error(f"{chunk_name}：讀取 chunk 失敗 → {e}")
-            tracker.mark_failed(chunk_name, f"讀取失敗：{e}")
-            failed_count += 1
-            continue
-
         ok = process_chunk(
             chunk_name=chunk_name,
-            chunk_text=chunk_text,
+            chunk_text=chunk_texts[chunk_name],
             extract_client=extract_client,
             analyze_client=analyze_client,
             model=model,
@@ -276,8 +286,7 @@ def main():
         )
 
         if ok:
-            tracker.mark_success(chunk_name)
-            success_count += 1
+            tracker.mark_success(chunk_name, fingerprints[chunk_name])
         else:
             tracker.mark_failed(chunk_name, "處理失敗，詳見 bad_chunks")
             failed_count += 1
@@ -288,13 +297,13 @@ def main():
     summary = tracker.summary()
     log.section("世界書資料擷取完成")
     log.success(f"成功：{summary['success']} 個 chunk")
-    if failed_count:
-        log.warning(
-            f"失敗：{failed_count} 個 chunk\n"
-            f"  → 失敗的原文已儲存至 {wb_bad_dir}/\n"
-            f"  → 修正 prompt 或手動調整後，重跑此模組即可自動補處理"
-        )
     log.info(f"結果已儲存至 {wb_response_dir}/")
+    if failed_count:
+        raise StepError(
+            f"{failed_count} 個 chunk 擷取失敗，結果不完整\n"
+            f"  → 失敗的原文已儲存至 {wb_bad_dir}/\n"
+            f"  → 重跑此步驟只會補處理失敗的部分"
+        )
 
 
 if __name__ == "__main__":

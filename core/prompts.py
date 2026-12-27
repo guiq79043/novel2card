@@ -383,12 +383,17 @@ def _build_hint_prefix() -> str:
     )
 
 
-def get_extract_prompt() -> str:
+def get_extract_prompt(for_worldbook: bool = False) -> str:
     """
     依據 config.yaml 的 extract_template 取得擷取 prompt。
     預設使用 standard。若 global_hint 非空，注入於最前方。
+
+    minimal 模板只要求角色、world_entries 固定為空，
+    因此擷取世界書時改用 standard。
     """
     key = get("extract_template", "standard")
+    if for_worldbook and key == "minimal":
+        key = "standard"
     if key not in _EXTRACT_TEMPLATES:
         raise ValueError(
             f"extract_template '{key}' 不存在。\n"

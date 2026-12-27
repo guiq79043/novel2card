@@ -1,14 +1,16 @@
 # core/api_client.py
 # 統一 API 客戶端
-# 處理：think 自動偵測、重試退避、JSON 搶救
+# 處理：串流接收、think 過濾、截斷與重複輸出偵測、重試退避、JSON 搶救
 
 import re
 import json
 import time
-from openai import OpenAI
+from typing import Any, Callable
+
+from openai import OpenAI, APIStatusError
 
 import core.logger as log
-from core.config import get
+from core.config import get, max_tokens_for
 
 
 # ============================================================
@@ -22,149 +24,95 @@ def _strip_think_tags(text: str) -> str:
     return re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL | re.IGNORECASE).strip()
 
 
-def _extract_content(response, model_has_thinking: bool | str) -> str:
-    """
-    從 API 回應中安全地取出純文字內容。
-
-    think 模式判斷：
-    - config 設定 thinking_mode: "auto"（預設）→ 自動偵測
-    - config 設定 thinking_mode: false          → 完全不處理 think
-    - 此函數的 model_has_thinking 參數由呼叫端依 config 傳入
-
-    自動偵測邏輯：
-    1. 嘗試讀取 reasoning_content 欄位（DeepSeek R1 via OpenAI 相容 API）
-    2. 嘗試移除 <think>...</think> 標籤
-    3. 若以上都沒有，直接回傳 content
-    """
-    message = response.choices[0].message
-
-    # thinking_mode: false → 直接回傳 content，不做任何處理
-    if model_has_thinking is False:
-        content = getattr(message, "content", None) or ""
-        return content.strip()
-
-    # 取得主要 content
-    content = getattr(message, "content", None) or ""
-
-    # 自動偵測：檢查是否有獨立的 reasoning_content 欄位
-    # （DeepSeek R1 透過 OpenAI 相容端點時的格式）
-    reasoning = getattr(message, "reasoning_content", None)
-    if reasoning:
-        log.debug(f"偵測到 reasoning_content 欄位（{len(reasoning)} 字），已略過")
-        # content 已經是純回答，不需要額外處理
-        return content.strip()
-
-    # 自動偵測：嘗試移除 <think> 標籤
-    if "<think>" in content.lower():
-        log.debug("偵測到 <think> 標籤，正在移除")
-        content = _strip_think_tags(content)
-
-    return content.strip()
-
-
 # ============================================================
 #  JSON 搶救
 # ============================================================
 
-def _rescue_json_regex(raw: str) -> any:
+def _strip_code_fence(text: str) -> str:
+    text = re.sub(r"^```(?:json)?\s*", "", text.strip())
+    return re.sub(r"\s*```$", "", text)
+
+
+def _rescue_json_scan(raw: str, accept: Callable[[Any], bool]) -> Any:
     """
-    第一層搶救：用 regex 從原始文字中提取 JSON。
+    第一層搶救：從每個 { 或 [ 開始嘗試解析，回傳第一個通過 accept 的結果。
     處理模型在 JSON 前後多輸出說明文字的情況。
+
+    必須用 accept 把關：外層 JSON 損壞時，內層的 tags、aliases 等小陣列
+    仍是合法 JSON，不能把它們當成完整結果。
     """
-    # 嘗試提取第一個完整的 JSON 陣列
-    arr_match = re.search(r"\[.*\]", raw, re.DOTALL)
-    if arr_match:
+    decoder = json.JSONDecoder(strict=False)
+    for match in re.finditer(r"[{\[]", raw):
         try:
-            return json.loads(arr_match.group())
+            value, _ = decoder.raw_decode(raw, match.start())
         except json.JSONDecodeError:
-            pass
-
-    # 嘗試提取第一個完整的 JSON 物件
-    obj_match = re.search(r"\{.*\}", raw, re.DOTALL)
-    if obj_match:
-        try:
-            return json.loads(obj_match.group())
-        except json.JSONDecodeError:
-            pass
-
+            continue
+        if accept(value):
+            return value
     return None
 
 
-def _rescue_json_model(raw: str, client: OpenAI, model: str) -> any:
-    """
-    第二層搶救：讓高性能模型重新格式化損壞的 JSON。
-    使用高性能模型（pro_model）以提高成功率。
-    """
-    log.warning("JSON regex 搶救失敗，嘗試呼叫模型修復...")
+def _rescue_json_model(raw: str, client: OpenAI, model: str) -> Any:
+    """第二層搶救：讓高性能模型重新格式化損壞的 JSON。"""
+    log.warning("JSON 掃描搶救失敗，嘗試呼叫模型修復...")
 
-    repair_messages = [
-        {
-            "role": "system",
-            "content": (
-                "你是一個 JSON 修復工具。\n"
-                "使用者會提供一段損壞或格式不正確的 JSON 文字，"
-                "你必須回傳修復後的合法 JSON，不得包含任何額外文字、說明或 markdown 標記。\n"
-                "只回傳純 JSON。"
-            ),
-        },
-        {
-            "role": "user",
-            "content": f"請修復以下 JSON：\n\n{raw}",
-        },
-    ]
-
+    repaired = call_api(
+        client=client,
+        model=model,
+        messages=[
+            {
+                "role": "system",
+                "content": (
+                    "你是一個 JSON 修復工具。\n"
+                    "使用者會提供一段損壞或格式不正確的 JSON 文字，"
+                    "你必須回傳修復後的合法 JSON，不得包含任何額外文字、說明或 markdown 標記。\n"
+                    "只回傳純 JSON。"
+                ),
+            },
+            {"role": "user", "content": f"請修復以下 JSON：\n\n{raw}"},
+        ],
+        temperature=0.0,
+        max_tokens=max_tokens_for("analyze"),
+    )
+    if repaired is None:
+        return None
     try:
-        repair_response = client.chat.completions.create(
-            model=model,
-            messages=repair_messages,
-            temperature=0.0,
-            max_tokens=8192,
-            timeout=120,
-        )
-        repaired_text = getattr(repair_response.choices[0].message, "content", "") or ""
-        repaired_text = _strip_think_tags(repaired_text).strip()
-
-        # 移除可能的 markdown 包裝
-        repaired_text = re.sub(r"^```(?:json)?\s*", "", repaired_text)
-        repaired_text = re.sub(r"\s*```$", "", repaired_text)
-
-        return json.loads(repaired_text)
-
-    except Exception as e:
+        return json.loads(_strip_code_fence(repaired), strict=False)
+    except json.JSONDecodeError as e:
         log.error(f"模型 JSON 修復失敗：{e}")
         return None
 
 
-def parse_json_response(raw: str, client: OpenAI, pro_model: str) -> any:
+def parse_json_response(
+    raw: str,
+    client: OpenAI,
+    pro_model: str,
+    accept: Callable[[Any], bool],
+) -> Any:
     """
     嘗試解析 JSON，失敗時依序嘗試：
     1. 直接解析
-    2. regex 搶救
+    2. 從文字中掃描出符合 accept 的 JSON
     3. 模型修復（使用高性能模型）
     回傳解析結果，全部失敗時回傳 None。
     """
     if not raw:
         return None
 
-    # 移除可能的 markdown code block 包裝
-    cleaned = re.sub(r"^```(?:json)?\s*", "", raw.strip())
-    cleaned = re.sub(r"\s*```$", "", cleaned)
+    cleaned = _strip_code_fence(raw)
 
-    # 第一層：直接解析
     try:
-        return json.loads(cleaned)
+        return json.loads(cleaned, strict=False)
     except json.JSONDecodeError:
         pass
 
-    log.warning("直接解析失敗，嘗試 regex 搶救...")
+    log.warning("直接解析失敗，嘗試從文字中掃描 JSON...")
 
-    # 第二層：regex 搶救
-    rescued = _rescue_json_regex(cleaned)
+    rescued = _rescue_json_scan(cleaned, accept)
     if rescued is not None:
-        log.success("regex 搶救成功")
+        log.success("JSON 掃描搶救成功")
         return rescued
 
-    # 第三層：模型修復
     rescued = _rescue_json_model(cleaned, client, pro_model)
     if rescued is not None:
         log.success("模型修復成功")
@@ -180,7 +128,8 @@ def parse_json_response(raw: str, client: OpenAI, pro_model: str) -> any:
 
 def make_client(api_key: str, api_base: str) -> OpenAI:
     """建立 OpenAI 相容客戶端"""
-    return OpenAI(api_key=api_key, base_url=api_base)
+    # 重試統一由 call_api 處理，關閉 SDK 內建重試避免次數相乘
+    return OpenAI(api_key=api_key, base_url=api_base, max_retries=0)
 
 
 def make_extract_client() -> OpenAI:
@@ -203,64 +152,153 @@ def make_analyze_client() -> OpenAI:
 #  統一 API 呼叫（含重試、退避、think 處理）
 # ============================================================
 
+# 重複輸出偵測：結尾這麼長的文字若完全由短片段循環組成，視為模型失控
+_LOOP_WINDOW     = 2000
+_LOOP_MAX_PERIOD = 400
+_LOOP_CHECK_STEP = 1000
+
+# 這些錯誤重試也不會成功（請求格式、金鑰、權限、模型名稱）
+_FATAL_STATUS = {400, 401, 403, 404, 422}
+
+# 已知不接受 temperature 的模型（執行期間偵測到後記住）
+_no_temperature: set[str] = set()
+
+
+class _OutputRejected(Exception):
+    """輸出已收到但不可用，且原樣重試沒有意義。"""
+
+
+def _is_looping(text: str) -> bool:
+    """判斷文字結尾是否陷入循環輸出。"""
+    if len(text) < _LOOP_WINDOW:
+        return False
+    tail = text[-_LOOP_WINDOW:]
+    return any(tail[p:] == tail[:-p] for p in range(1, _LOOP_MAX_PERIOD + 1))
+
+
+class _LoopGuard:
+    """累積串流文字，每隔一段長度檢查一次是否循環。"""
+
+    def __init__(self):
+        self.parts: list[str] = []
+        self._tail = ""
+        self._unchecked = 0
+
+    def add(self, piece: str):
+        self.parts.append(piece)
+        self._tail = (self._tail + piece)[-_LOOP_WINDOW:]
+        self._unchecked += len(piece)
+        if self._unchecked >= _LOOP_CHECK_STEP:
+            self._unchecked = 0
+            if _is_looping(self._tail):
+                raise ValueError("模型陷入重複輸出，已提前中止")
+
+
+def _stream_once(client: OpenAI, params: dict) -> str:
+    """
+    發出一次串流請求，回傳完整的 content。
+
+    使用串流是因為輸出可能很長：逾時只計算「多久沒收到新資料」，
+    而且發現重複輸出時可以立刻中斷，不必等到輸出上限。
+    """
+    content, reasoning = _LoopGuard(), _LoopGuard()
+    finish_reason = None
+
+    with client.chat.completions.create(stream=True, **params) as stream:
+        for chunk in stream:
+            if not chunk.choices:
+                continue
+            choice = chunk.choices[0]
+            if choice.delta is not None:
+                # DeepSeek 等模型把思考過程放在獨立欄位，不屬於回答
+                thought = getattr(choice.delta, "reasoning_content", None)
+                if thought:
+                    reasoning.add(thought)
+                if choice.delta.content:
+                    content.add(choice.delta.content)
+            if choice.finish_reason:
+                finish_reason = choice.finish_reason
+
+    if finish_reason == "length":
+        limit = params.get("max_tokens")
+        raise _OutputRejected(
+            "輸出達到長度上限而被截斷，結果不完整，已捨棄\n"
+            f"  → 目前上限：{limit or '未指定（由 API 決定）'}\n"
+            "  → 請在 config.yaml 調高 extract_max_tokens / analyze_max_tokens，"
+            "或調低 max_chunk_chars"
+        )
+    if finish_reason == "content_filter":
+        raise _OutputRejected("輸出被 API 的內容審查攔截")
+
+    return "".join(content.parts)
+
+
 def call_api(
     client: OpenAI,
     model: str,
     messages: list[dict],
     *,
     temperature: float = 0.4,
-    max_tokens: int = 8192,
-    timeout: int = 300,
+    max_tokens: int | None = None,       # None = 不指定，使用模型上限
+    timeout: int = 600,                  # 多久沒收到新資料算逾時（秒）
     thinking_mode: str | bool = "auto",  # "auto" | False
-    extra_params: dict = None,           # 傳給模型的額外參數（如 thinking budget）
 ) -> str | None:
     """
     統一 API 呼叫入口。
 
     - 自動處理重試（指數退避）
-    - 自動處理 think 內容過濾
-    - 區分錯誤類型：限流 / 格式 / 網路
+    - 自動過濾 think 內容
+    - 輸出被截斷或為空時視為失敗，不會把殘缺結果交給後續步驟
 
     回傳純文字內容，失敗時回傳 None。
     """
-    retry_limit = get("retry_limit", 3)
-    params = dict(
-        model=model,
-        messages=messages,
-        temperature=temperature,
-        max_tokens=max_tokens,
-        timeout=timeout,
-    )
-    if extra_params:
-        params.update(extra_params)
+    retry_limit = max(1, int(get("retry_limit", 3)))
+    params = dict(model=model, messages=messages, timeout=timeout)
+    if model not in _no_temperature:
+        params["temperature"] = temperature
+    if max_tokens:
+        params["max_tokens"] = max_tokens
 
-    last_error = None
-    for attempt in range(1, retry_limit + 1):
+    attempt = 1
+    while True:
         try:
-            response = client.chat.completions.create(**params)
-            content = _extract_content(response, thinking_mode)
-
-            if content is None:
+            content = _stream_once(client, params)
+            if thinking_mode is not False:
+                content = _strip_think_tags(content)
+            content = content.strip()
+            if not content:
                 raise ValueError("API 回傳空內容")
-
             return content
 
+        except _OutputRejected as e:
+            log.error(f"API 輸出不可用：{e}")
+            return None
+
         except Exception as e:
-            last_error = e
             err_str = str(e)
+            status = e.status_code if isinstance(e, APIStatusError) else None
 
-            is_rate_limit = "429" in err_str or "rate limit" in err_str.lower()
-            is_last = attempt == retry_limit
+            # 部分模型（如 Claude 4.7 以後）不接受 temperature，拿掉後立即重送
+            if status == 400 and "temperature" in err_str and "temperature" in params:
+                log.info(f"{model} 不接受 temperature 參數，改用模型預設值")
+                _no_temperature.add(model)
+                del params["temperature"]
+                continue
 
-            if is_last:
+            if status in _FATAL_STATUS:
+                log.error(f"API 拒絕請求（{status}），請檢查設定：{err_str}")
+                return None
+            if attempt >= retry_limit:
                 log.error(f"API 呼叫失敗（第 {attempt} 次，已達上限）：{err_str}")
                 return None
 
+            is_rate_limit = (
+                status == 429 or "429" in err_str or "rate limit" in err_str.lower()
+            )
             wait = (4 ** attempt) if is_rate_limit else (2 * attempt)
             log.warning(
                 f"API 呼叫失敗（第 {attempt}/{retry_limit} 次）：{err_str}\n"
                 f"  → {'限流，' if is_rate_limit else ''}等待 {wait} 秒後重試"
             )
             time.sleep(wait)
-
-    return None
+            attempt += 1

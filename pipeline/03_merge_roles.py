@@ -2,8 +2,9 @@
 # 角色整合模組
 #
 # 讀取 02a 輸出的所有角色擷取結果，執行：
-#   1. 統計每個角色的出現次數，低於門檻的移至 minor_roles 資料夾
-#   2. 用模型判斷別名（哪些名字是同一個角色），合併為單一主名
+#   1. 用模型判斷別名（哪些名字是同一個角色），合併為單一主名
+#   2. 統計合併後的出現次數，低於門檻的移至 minor_roles 資料夾
+#      （必須先合併：同一角色的次數可能分散在多個稱呼上）
 #   3. 將同一角色的所有來源資料整合成一個 JSON 陣列，輸出至 roles_json/
 #
 # 輸出：
@@ -11,12 +12,12 @@
 #   data/roles_json_minor/{名字}.json   ← 次要角色（手動移回才生成卡片）
 #   data/roles_json/character_stats.json ← 統計資料（debug 用）
 
-import json
 import time
 from collections import defaultdict
 from pathlib import Path
 
-from core.config import get, load_config
+from core.config import get, load_config, max_tokens_for, require_settings
+from core.errors import StepError
 from core.file_utils import (
     read_json, write_json, list_files,
     safe_filename, ensure_dirs,
@@ -60,7 +61,7 @@ def collect_all_characters(char_response_dir: Path) -> dict[str, list]:
         for char in characters:
             if not isinstance(char, dict):
                 continue
-            name = char.get("name", "").strip()
+            name = str(char.get("name") or "").strip()
             if not name:
                 continue
             entry = dict(char)
@@ -71,39 +72,7 @@ def collect_all_characters(char_response_dir: Path) -> dict[str, list]:
 
 
 # ============================================================
-#  第二步：次要角色篩選
-# ============================================================
-
-def split_minor_roles(
-    raw: dict[str, list],
-    threshold: int,
-) -> tuple[dict[str, list], dict[str, list]]:
-    """
-    依出現次數（條目總數）將角色分為主要和次要。
-    threshold = 0 時停用篩選，全部視為主要。
-    回傳 (主要角色dict, 次要角色dict)。
-    """
-    if threshold <= 0:
-        return raw, {}
-
-    major = {}
-    minor = {}
-    for name, entries in raw.items():
-        if len(entries) >= threshold:
-            major[name] = entries
-        else:
-            minor[name] = entries
-
-    if minor:
-        log.info(
-            f"次要角色篩選：{len(minor)} 個角色出現次數 < {threshold}，"
-            f"移至 minor 資料夾"
-        )
-    return major, minor
-
-
-# ============================================================
-#  第三步：別名合併（模型判斷）
+#  第二步：別名合併（模型判斷）
 # ============================================================
 
 _ALIAS_MERGE_SYSTEM = """\
@@ -139,6 +108,7 @@ def detect_aliases_batch(
     analyze_client,
     pro_model: str,
     thinking_mode,
+    max_tokens: int | None,
 ) -> list[dict] | None:
     """
     送一批名字給模型判斷別名關係。
@@ -154,20 +124,57 @@ def detect_aliases_batch(
         model=model,
         messages=messages,
         temperature=0.1,   # 低溫度，減少模型隨機合併
-        max_tokens=4096,
-        timeout=120,
+        max_tokens=max_tokens,
         thinking_mode=thinking_mode,
     )
 
     if raw is None:
         return None
 
-    parsed = parse_json_response(raw, analyze_client, pro_model)
+    parsed = parse_json_response(
+        raw, analyze_client, pro_model,
+        accept=lambda d: isinstance(d, list) and bool(d) and all(
+            isinstance(g, dict) and "canonical" in g for g in d
+        ),
+    )
     if not isinstance(parsed, list):
         log.warning("別名判斷：模型回傳格式異常，此批次跳過合併")
         return None
 
     return parsed
+
+
+def _apply_groups(result: list, batch: list[str], alias_map: dict[str, str]):
+    """
+    將一批判斷結果併入 alias_map。
+
+    只採用批次中真實存在的名字，忽略模型自行編造的；
+    同一個名字被放進多個群組時以第一次為準，避免把兩個角色串在一起。
+    """
+    known = set(batch)
+    used: set[str] = set()
+
+    for group in result:
+        if not isinstance(group, dict):
+            continue
+        aliases = group.get("aliases")
+        candidates = [group.get("canonical")] + (aliases if isinstance(aliases, list) else [])
+
+        members: list[str] = []
+        for raw_name in candidates:
+            name = str(raw_name or "").strip()
+            if name in known and name not in used:
+                used.add(name)
+                members.append(name)
+        if not members:
+            continue
+
+        # members[0] 是模型選的主名（不存在時為第一個有效別名）
+        canonical = alias_map[members[0]]
+        merged_roots = {alias_map[m] for m in members}
+        for name, root in alias_map.items():
+            if root in merged_roots:
+                alias_map[name] = canonical
 
 
 def build_alias_map(
@@ -177,20 +184,26 @@ def build_alias_map(
     analyze_client,
     pro_model: str,
     thinking_mode,
+    max_tokens: int | None,
     batch_size: int,
     sleep_interval: float,
 ) -> dict[str, str]:
     """
     分批對所有名字進行別名判斷，
     回傳 {任意名字: 主名} 的對應表。
-    """
-    alias_map: dict[str, str] = {}
 
-    # 分批處理
+    names 應依重要性（出現次數）由高到低排序。從第二批起會附上
+    前面最重要的主名一起判斷，否則跨批次的別名永遠不會被合併。
+    """
+    alias_map: dict[str, str] = {name: name for name in names}
+
     batches = [names[i:i+batch_size] for i in range(0, len(names), batch_size)]
     log.info(f"別名判斷：{len(names)} 個名字，分 {len(batches)} 批處理")
 
-    for i, batch in enumerate(log.progress(batches, desc="別名判斷", unit="批"), 1):
+    for i, new_names in enumerate(log.progress(batches, desc="別名判斷", unit="批"), 1):
+        seen = names[:(i - 1) * batch_size]
+        anchors = list(dict.fromkeys(alias_map[n] for n in seen))[:batch_size]
+        batch = anchors + new_names
         log.debug(f"第 {i}/{len(batches)} 批（{len(batch)} 個名字）")
 
         result = detect_aliases_batch(
@@ -200,38 +213,13 @@ def build_alias_map(
             analyze_client=analyze_client,
             pro_model=pro_model,
             thinking_mode=thinking_mode,
+            max_tokens=max_tokens,
         )
 
         if result is None:
             log.warning(f"第 {i} 批別名判斷失敗，此批名字各自獨立保留")
-            for name in batch:
-                alias_map[name] = name
-            continue
-
-        # 建立對應表：所有名字（含別名）都指向主名
-        seen_in_result = set()
-        for group in result:
-            if not isinstance(group, dict):
-                continue
-            canonical = group.get("canonical", "").strip()
-            aliases   = group.get("aliases", [])
-            if not canonical:
-                continue
-
-            alias_map[canonical] = canonical
-            seen_in_result.add(canonical)
-
-            for alias in aliases:
-                alias = alias.strip()
-                if alias and alias != canonical:
-                    alias_map[alias] = canonical
-                    seen_in_result.add(alias)
-
-        # 模型漏列的名字保持獨立
-        for name in batch:
-            if name not in seen_in_result:
-                log.debug(f"別名判斷：模型漏列「{name}」，保持獨立")
-                alias_map[name] = name
+        else:
+            _apply_groups(result, batch, alias_map)
 
         if i < len(batches):
             time.sleep(sleep_interval)
@@ -240,7 +228,7 @@ def build_alias_map(
 
 
 # ============================================================
-#  第四步：依別名表合併角色資料
+#  第三步：依別名表合併角色資料
 # ============================================================
 
 def merge_by_alias(
@@ -265,6 +253,38 @@ def merge_by_alias(
             entry["標準化名字"] = canonical
 
     return dict(merged)
+
+
+# ============================================================
+#  第四步：次要角色篩選
+# ============================================================
+
+def split_minor_roles(
+    raw: dict[str, list],
+    threshold: int,
+) -> tuple[dict[str, list], dict[str, list]]:
+    """
+    依出現次數（條目總數）將角色分為主要和次要。
+    threshold = 0 時停用篩選，全部視為主要。
+    回傳 (主要角色dict, 次要角色dict)。
+    """
+    if threshold <= 0:
+        return raw, {}
+
+    major = {}
+    minor = {}
+    for name, entries in raw.items():
+        if len(entries) >= threshold:
+            major[name] = entries
+        else:
+            minor[name] = entries
+
+    if minor:
+        log.info(
+            f"次要角色篩選：{len(minor)} 個角色出現次數 < {threshold}，"
+            f"移至 minor 資料夾"
+        )
+    return major, minor
 
 
 # ============================================================
@@ -294,6 +314,11 @@ def main():
     if thinking_mode in ("false", False):
         thinking_mode = False
 
+    require_settings(
+        "api_key", "api_base", "model",
+        "pro_api_key", "pro_api_base", "pro_model",
+    )
+
     # 別名判斷用哪個模型
     if alias_model_key == "analyze":
         alias_client = make_analyze_client()
@@ -311,48 +336,22 @@ def main():
     # 高性能模型客戶端（JSON 修復用）
     analyze_client = make_analyze_client()
 
-    # 驗證必要設定
-    if not get("api_key") or not model:
-        log.error("請在 config.yaml 設定 api_key 和 model")
-        return
-    if not get("pro_api_key") or not pro_model:
-        log.error("請在 config.yaml 設定 pro_api_key 和 pro_model（用於 JSON 修復）")
-        return
-
     if not char_response_dir.exists():
-        log.error(f"找不到 {char_response_dir}，請先執行 02a_extract_characters.py")
-        return
+        raise StepError(f"找不到 {char_response_dir}，請先執行步驟 02a 擷取角色資料")
 
     # ── 第一步：收集 ───────────────────────────────────────
     log.section("第一步：收集角色擷取結果")
     raw = collect_all_characters(char_response_dir)
 
     if not raw:
-        log.error("沒有找到任何角色資料，請確認 02a 已成功執行")
-        return
+        raise StepError("沒有找到任何角色資料，請確認步驟 02a 已成功執行")
 
     log.success(f"收集完成：{len(raw)} 個不同名字")
 
-    # ── 第二步：次要角色篩選 ───────────────────────────────
-    log.section("第二步：次要角色篩選")
-    major_raw, minor_raw = split_minor_roles(raw, threshold)
-    log.info(f"主要角色：{len(major_raw)} 個｜次要角色：{len(minor_raw)} 個")
+    # ── 第二步：別名合併 ───────────────────────────────────
+    log.section("第二步：別名合併")
 
-    # 次要角色直接輸出（不做別名合併，節省 API 費用）
-    for name, entries in minor_raw.items():
-        safe_name = safe_filename(name)
-        write_json(minor_dir / f"{safe_name}.json", entries)
-    if minor_raw:
-        log.info(f"次要角色已儲存至 {minor_dir}/（手動移回 roles_json/ 才會生成卡片）")
-
-    if not major_raw:
-        log.warning("沒有主要角色，流程結束")
-        return
-
-    # ── 第三步：別名合併 ───────────────────────────────────
-    log.section("第三步：別名合併")
-
-    names = list(major_raw.keys())
+    names = sorted(raw, key=lambda n: len(raw[n]), reverse=True)
 
     if alias_merge:
         alias_map = build_alias_map(
@@ -362,10 +361,13 @@ def main():
             analyze_client=analyze_client,
             pro_model=pro_model,
             thinking_mode=alias_thinking,
+            max_tokens=max_tokens_for(
+                "analyze" if alias_model_key == "analyze" else "extract"
+            ),
             batch_size=batch_size,
             sleep_interval=sleep_interval,
         )
-        merged = merge_by_alias(major_raw, alias_map)
+        merged = merge_by_alias(raw, alias_map)
 
         # 統計合併結果
         merged_count = sum(
@@ -375,13 +377,29 @@ def main():
         log.success(f"別名合併完成：{len(names)} 個名字 → {len(merged)} 個角色（合併了 {merged_count} 個別名）")
     else:
         log.info("alias_merge = false，跳過別名合併")
-        merged = {name: entries for name, entries in major_raw.items()}
+        merged = raw
+
+    # ── 第三步：次要角色篩選 ───────────────────────────────
+    log.section("第三步：次要角色篩選")
+    major, minor = split_minor_roles(merged, threshold)
+    log.info(f"主要角色：{len(major)} 個｜次要角色：{len(minor)} 個")
 
     # ── 第四步：輸出 ───────────────────────────────────────
     log.section("第四步：輸出角色資料")
 
+    # 清掉上一次由本步驟產生的檔案；使用者手動移入 role_dir 的不在統計檔中，會保留
+    stats_path = role_dir / "character_stats.json"
+    if stats_path.exists():
+        for name in read_json(stats_path):
+            (role_dir / f"{safe_filename(name)}.json").unlink(missing_ok=True)
+    for old in list_files(minor_dir, "*.json"):
+        old.unlink()
+
+    for name, entries in minor.items():
+        write_json(minor_dir / f"{safe_filename(name)}.json", entries)
+
     stats = {}
-    for canonical, entries in log.progress(merged.items(), desc="輸出角色資料", unit="個"):
+    for canonical, entries in log.progress(major.items(), desc="輸出角色資料", unit="個"):
         safe_name = safe_filename(canonical)
         write_json(role_dir / f"{safe_name}.json", entries)
         stats[canonical] = {
@@ -390,12 +408,20 @@ def main():
         }
 
     # 輸出統計檔（供 debug 和 04_create_cards 參考）
-    write_json(role_dir / "character_stats.json", stats)
+    write_json(stats_path, stats)
 
     log.section("角色整合完成")
-    log.success(f"主要角色：{len(merged)} 個 → {role_dir}/")
-    if minor_raw:
-        log.info(f"次要角色：{len(minor_raw)} 個 → {minor_dir}/")
+    log.success(f"主要角色：{len(major)} 個 → {role_dir}/")
+    if minor:
+        log.info(
+            f"次要角色：{len(minor)} 個 → {minor_dir}/"
+            "（手動移回 roles_json/ 才會生成卡片）"
+        )
+    if not major:
+        raise StepError(
+            f"沒有角色達到門檻（出現 {threshold} 次），"
+            "請調低 config.yaml 的 minor_role_threshold"
+        )
 
 
 if __name__ == "__main__":

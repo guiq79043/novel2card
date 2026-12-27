@@ -66,6 +66,11 @@ python run_all.py
     [d] 分步執行
     [q] 離開
 
+第一次執行時會從 `config.example.yaml` 自動建立 `config.yaml`。請修改
+`config.yaml`；它含有 API key，已被 `.gitignore` 排除，不會被 git 提交。
+
+小說檔案支援 UTF-8、UTF-16、GBK / GB18030、Big5，會自動判斷編碼。
+
 在選單裡改完設定不需要重啟，每次執行步驟前都會重新讀取 `config.yaml`。
 
 ------------------------------------------------------------------------
@@ -141,8 +146,7 @@ global_hint: |
 ```{=html}
 </summary>
 ```
-程式根據 `minor_role_threshold`（預設 3
-次）判斷次要角色。整本小說只有一個 chunk 時，所有角色出現次數都是
+程式在合併別名之後，根據 `minor_role_threshold` 判斷次要角色。整本小說只有一個 chunk 時，所有角色出現次數都是
 1，因此全部會被歸類到 `data/roles_json_minor/`，不自動生成卡片。
 
 解決方法： - 把 `minor_role_threshold` 改成 `0` 或 `1`\
@@ -180,7 +184,27 @@ SillyTavern。草稿卡裡的 `_draft` 欄位刪掉就是正式卡片。
 </summary>
 ```
 提取步驟（02a /
-02b）和世界書生成步驟（05）都有斷點續傳，直接重跑會自動跳過已成功的部分，只處理失敗和未完成的內容。
+02b）和世界書生成步驟（05）都有斷點續傳，直接重跑會自動跳過已成功的部分，只處理失敗、未完成和內容有變的部分。
+
+換成另一本小說時，步驟 01 會自動把上一本的所有輸出（包含角色卡和世界書）移到
+`data/archive/`。
+
+```{=html}
+</details>
+```
+```{=html}
+<details>
+```
+```{=html}
+<summary>
+```
+提示「輸出達到長度上限而被截斷」怎麼辦？
+```{=html}
+</summary>
+```
+預設不限制輸出長度，由 API 使用模型自己的上限，但有些 API
+在不指定時會套用偏低的預設值。請在 `config.yaml` 把 `extract_max_tokens` 或
+`analyze_max_tokens` 改成模型支援的最大輸出，或調低 `max_chunk_chars`。
 
 ```{=html}
 </details>
@@ -231,9 +255,11 @@ worldbook_type_whitelist: ["rule", "item"]
 
     novel2card/
     ├── run_all.py            主入口
-    ├── config.yaml           所有設定，有詳細中文註解
+    ├── config.example.yaml   設定範本，有詳細中文註解
+    ├── config.yaml           你的設定（首次執行自動建立，不會提交到 git）
     ├── a.txt                 你的小說放這裡
     ├── requirements.txt
+    ├── tests/                回歸測試：python -m unittest discover tests
     ├── core/
     │   ├── api_client.py     API 呼叫、think 處理、JSON 修復
     │   ├── prompts.py        所有 prompt 模板（自訂模板在這裡填）

@@ -8,13 +8,15 @@
 #   "chunk_001": {
 #     "status": "success" | "failed" | "skipped",
 #     "timestamp": "2024-01-01 12:00:00",
+#     "fingerprint": "輸入內容的指紋",
 #     "note": "可選的備註（如失敗原因）"
 #   },
 #   ...
 # }
 #
 # 重跑時：
-#   - status = "success" → 跳過
+#   - status = "success" 且內容指紋相同 → 跳過
+#   - 內容已改變（例如換了小說、重新分段）→ 重新處理
 #   - status = "failed"  → 重新處理
 #   - status = "skipped" → 重新處理
 
@@ -64,23 +66,26 @@ class ProgressTracker:
 
     # ── 查詢 ──────────────────────────────────────────────
 
-    def is_done(self, chunk_name: str) -> bool:
+    def is_done(self, chunk_name: str, fingerprint: str) -> bool:
         """
-        回傳 True 代表此 chunk 已成功完成，可跳過。
+        回傳 True 代表此 chunk 已成功完成且內容沒變，可跳過。
         failed / skipped / 不存在 都應重新處理。
         """
         entry = self._data.get(chunk_name)
         if entry is None:
             return False
-        return entry.get("status") == STATUS_SUCCESS
+        return (
+            entry.get("status") == STATUS_SUCCESS
+            and entry.get("fingerprint") == fingerprint
+        )
 
     def get_status(self, chunk_name: str) -> str | None:
         entry = self._data.get(chunk_name)
         return entry.get("status") if entry else None
 
-    def pending_chunks(self, all_chunks: list[str]) -> list[str]:
-        """回傳尚未成功完成的 chunk 清單（保持原始順序）。"""
-        return [c for c in all_chunks if not self.is_done(c)]
+    def pending_chunks(self, fingerprints: dict[str, str]) -> list[str]:
+        """傳入 {名稱: 內容指紋}，回傳尚未成功完成的清單（保持原始順序）。"""
+        return [c for c, fp in fingerprints.items() if not self.is_done(c, fp)]
 
     def summary(self) -> dict:
         """回傳各狀態的數量統計。"""
@@ -93,8 +98,8 @@ class ProgressTracker:
 
     # ── 更新 ──────────────────────────────────────────────
 
-    def mark_success(self, chunk_name: str, note: str = ""):
-        self._update(chunk_name, STATUS_SUCCESS, note)
+    def mark_success(self, chunk_name: str, fingerprint: str, note: str = ""):
+        self._update(chunk_name, STATUS_SUCCESS, note, fingerprint)
 
     def mark_failed(self, chunk_name: str, note: str = ""):
         self._update(chunk_name, STATUS_FAILED, note)
@@ -102,11 +107,12 @@ class ProgressTracker:
     def mark_skipped(self, chunk_name: str, note: str = ""):
         self._update(chunk_name, STATUS_SKIPPED, note)
 
-    def _update(self, chunk_name: str, status: str, note: str):
+    def _update(self, chunk_name: str, status: str, note: str, fingerprint: str = ""):
         self._data[chunk_name] = {
             "status":    status,
             "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
             "note":      note,
+            "fingerprint": fingerprint,
         }
         self._save()
 
