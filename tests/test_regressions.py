@@ -278,6 +278,29 @@ class PipelineCase(unittest.TestCase):
         self.assertEqual(card["personality"], "冷靜\n毒舌")
         self.assertIn("x", card["tags"])
 
+    def test_multiple_greeting_styles(self):
+        Path("data/roles_json").mkdir(parents=True)
+        Path("data/roles_json/林夜.json").write_text('[{"name": "林夜", "aliases": []}]')
+        self.configure(greeting_styles=["dialogue", "conflict", "雨夜重逢"], retry_limit=1)
+
+        def reply(b):
+            text = user_text(b)
+            if "再寫一則開場白" not in text:
+                return ok({"name": "林夜", "description": "d", "first_mes": "主要"})
+            if "雨夜重逢" in text:
+                return "雨夜的「開場」", "stop"
+            return 500, "boom"  # 其中一則失敗不影響角色卡
+        FakeAPI.reply = reply
+        cards.main()
+        data = read_json("data/cards/林夜.json")["data"]
+        self.assertIn("以角色的台詞為主", user_text(FakeAPI.requests[0]))
+        self.assertEqual(data["first_mes"], "主要")
+        self.assertEqual(data["alternate_greetings"], ["雨夜的「開場」"])
+
+    def test_setup_lists_every_greeting_style(self):
+        import run_all
+        self.assertEqual(set(run_all._GREETING_STYLE_DESC), set(prompts.GREETING_STYLES))
+
     # ---------- 世界書 ----------
 
     def write_entries(self, *entries):
@@ -359,6 +382,14 @@ class PipelineCase(unittest.TestCase):
         worldbook.main()
         self.assertEqual(len(FakeAPI.requests), count)
 
+    def test_copied_example_text_is_dropped(self):
+        self.write_and_split("內容")
+        FakeAPI.reply = lambda b: ok({"characters": [
+            {"name": "本名"}, {"name": "林夜", "aliases": ["綽號", "夜哥"], "background": "身份、能力、經歷、目標"}]})
+        characters.main()
+        saved = read_json("data/responses/characters/chunk_001.json")["characters"]
+        self.assertEqual([(c["name"], c["aliases"], c["background"]) for c in saved], [("林夜", ["夜哥"], "")])
+
     def test_flow_follows_extract_mode(self):
         import run_all
         self.assertEqual(run_all.flow_full_all(), ["1", "7", "4", "5", "6"])
@@ -366,10 +397,9 @@ class PipelineCase(unittest.TestCase):
         self.assertEqual(run_all.flow_full_all(), ["1", "2", "3", "4", "5", "6"])
 
     def test_prompt_settings(self):
-        self.configure(global_hint="「我」是林夜", output_language="繁體中文")
+        self.configure(global_hint="「我」是林夜")
         card = prompts.build_card_messages("林夜", "資料")
         self.assertIn("「我」是林夜", card[0]["content"])
-        self.assertIn("使用繁體中文書寫", card[1]["content"])
         self.assertIn("「我」是林夜", prompts.build_alias_messages([])[0]["content"])
         self.configure(card_template="custom_1")
         with self.assertRaises(StepError):  # 還沒填寫的自定義模板

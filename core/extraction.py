@@ -23,12 +23,20 @@ from core.file_utils import (
     list_files, ensure_dirs, text_fingerprint,
 )
 from core.progress import ProgressTracker
-from core.prompts import CHARACTER_FIELDS, build_extract_messages
+from core.prompts import (
+    CHARACTER_FIELDS, EXTRACT_PLACEHOLDERS, build_extract_messages,
+)
 
 
 # ============================================================
 #  資料驗證
 # ============================================================
+
+def _text(value) -> str:
+    """轉成乾淨的字串；null 或照抄範例的說明文字視為沒有內容。"""
+    text = str(value or "").strip()
+    return "" if text in EXTRACT_PLACEHOLDERS else text
+
 
 def _string_list(value) -> list[str]:
     """模型可能把陣列欄位填成字串或 null，統一成字串陣列。"""
@@ -36,7 +44,7 @@ def _string_list(value) -> list[str]:
         value = [value]
     if not isinstance(value, list):
         return []
-    return [str(v).strip() for v in value if v and str(v).strip()]
+    return [text for v in value if (text := _text(v))]
 
 
 def _clean_characters(items: list) -> list[dict]:
@@ -44,7 +52,7 @@ def _clean_characters(items: list) -> list[dict]:
     for item in items:
         if not isinstance(item, dict):
             continue
-        name = str(item.get("name") or "").strip()
+        name = _text(item.get("name"))
         if not name:
             continue
         cleaned = {"name": name, "aliases": _string_list(item.get("aliases"))}
@@ -55,7 +63,7 @@ def _clean_characters(items: list) -> list[dict]:
             elif isinstance(value, list):
                 cleaned[field] = "\n".join(_string_list(value))
             else:
-                cleaned[field] = str(value or "").strip()
+                cleaned[field] = _text(value)
         valid.append(cleaned)
     return valid
 
@@ -68,8 +76,8 @@ def _clean_world_entries(items: list) -> list[dict]:
     for item in items:
         if not isinstance(item, dict):
             continue
-        name    = str(item.get("name") or "").strip()
-        content = str(item.get("content") or "").strip()
+        name    = _text(item.get("name"))
+        content = _text(item.get("content"))
         if not name or not content:
             continue
         entry_type = item.get("type")

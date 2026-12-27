@@ -20,7 +20,9 @@ from core.api_client import (
     make_analyze_client, call_api,
     parse_json_response,
 )
-from core.prompts import CHARACTER_FIELDS, build_card_messages
+from core.prompts import (
+    CHARACTER_FIELDS, build_card_messages, build_greeting_messages, greeting_styles,
+)
 import core.logger as log
 
 
@@ -236,7 +238,32 @@ def process_single_character(
     if not validate_and_patch(parsed, character_name):
         return None
 
-    return build_chara_card_v3(parsed, novel_title, creator)
+    card = build_chara_card_v3(parsed, novel_title, creator)
+    card["data"]["alternate_greetings"] = generate_alternate_greetings(
+        card["data"], client, pro_model, thinking_mode
+    )
+    return card
+
+
+def generate_alternate_greetings(
+    card_data: dict, client, pro_model: str, thinking_mode,
+) -> list[str]:
+    """依 greeting_styles 第二項起的風格各寫一則。失敗的略過，不影響角色卡本身。"""
+    greetings = []
+    for style in greeting_styles()[1:]:
+        text = call_api(
+            client=client,
+            model=pro_model,
+            messages=build_greeting_messages(card_data, style),
+            temperature=0.8,
+            max_tokens=max_tokens_for("analyze"),
+            thinking_mode=thinking_mode,
+        )
+        if text:
+            greetings.append(text)
+        else:
+            log.warning(f"{card_data['name']}：替代開場白生成失敗，已略過（{style}）")
+    return greetings
 
 
 # ============================================================

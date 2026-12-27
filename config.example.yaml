@@ -111,10 +111,6 @@ extract_mode: "combined"
 
 # ===== 模板選擇 =====
 
-# 角色卡與世界書使用的語言。留空 = 與小說相同（含簡繁）
-# 範例：output_language: "繁體中文"
-output_language: ""
-
 # 擷取模板（控制從小說中提取多少資訊）：
 #   minimal  → 只提取主要角色的核心資訊，最省 token
 #   standard → 提取有一定重要性的角色與世界觀資訊（預設）
@@ -130,6 +126,21 @@ extract_template: "standard"
 #   concise  → 精簡風格，適合快速生成次要角色
 #   custom_1 / custom_2 → 自定義（在 core/prompts.py 開頭填入規則）
 card_template: "default"
+
+# 開場白風格，可以填多種：
+#   第一種是角色卡的主要開場白，其餘放進「替代開場白」，在 SillyTavern 可左右滑動切換
+#   每多一種，每個角色會多一次請求
+#
+#   scene     → 場景敘事：先描寫場景和動作，再開口（預設）
+#   dialogue  → 對話為主：動作描寫很少
+#   daily     → 輕鬆日常
+#   conflict  → 緊張衝突：一開頭就有事發生
+#   warm      → 溫柔細膩
+#   monologue → 第一人稱獨白
+#   也可以直接用自己的話描述，例如 "雨夜重逢，角色渾身是傷"
+#
+# 範例：greeting_styles: ["scene", "conflict", "雨夜重逢，角色渾身是傷"]
+greeting_styles: ["scene"]
 
 # 世界書生成模板（控制世界書條目的寫作風格）：
 #   narrative    → 敘事風格，帶有文學性，融入小說氛圍（預設）

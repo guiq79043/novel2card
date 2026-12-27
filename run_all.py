@@ -336,6 +336,14 @@ _CARD_TEMPLATE_DESC = {
     "custom_1": "自定義模板 1（在 core/prompts.py 填入）",
     "custom_2": "自定義模板 2（在 core/prompts.py 填入）",
 }
+_GREETING_STYLE_DESC = {
+    "scene":     "場景敘事",
+    "dialogue":  "對話為主",
+    "daily":     "輕鬆日常",
+    "conflict":  "緊張衝突",
+    "warm":      "溫柔細膩",
+    "monologue": "第一人稱獨白",
+}
 _WORLDBOOK_TEMPLATE_DESC = {
     "narrative":     "敘事風格，帶有文學性，融入小說氛圍（推薦）",
     "informational": "資訊風格，精確的百科式描述，適合規則類設定",
@@ -441,7 +449,7 @@ def _ask_multiselect(prompt: str, options: dict, default: list) -> list:
 
 
 # 舊版 config.yaml 中已無作用的欄位，重新設定時移除
-_LEGACY_KEYS = ("worldbook_name", "thinking_budget", "worldbook_raw_dir")
+_LEGACY_KEYS = ("worldbook_name", "thinking_budget", "worldbook_raw_dir", "output_language")
 
 
 def run_setup():
@@ -527,14 +535,18 @@ def run_setup():
         default="default",
     )
     print()
+    print(dim("  第一種是主要開場白，其餘會成為可滑動切換的替代開場白；每多一種，每個角色多一次請求"))
+    cfg["greeting_styles"] = _ask_multiselect(
+        "開場白風格（可選多種）：",
+        _GREETING_STYLE_DESC,
+        default=["scene"],
+    ) or ["scene"]
+    print()
     cfg["worldbook_template"] = _ask_choice(
         "世界書生成模板（控制世界書條目的寫作風格）：",
         _WORLDBOOK_TEMPLATE_DESC,
         default="narrative",
     )
-
-    print()
-    cfg["output_language"] = _ask_input("角色卡與世界書的語言（留空 = 與小說相同，例如：繁體中文）", "")
 
     # ── [6/8] 角色合併設定 ─────────────────────────────────
     print()
@@ -622,8 +634,8 @@ def run_setup():
         ("輸出上限",         f"擷取 {cfg['extract_max_tokens'] or '模型上限'}／生成 {cfg['analyze_max_tokens'] or '模型上限'}"),
         ("擷取模板",         cfg["extract_template"]),
         ("合併擷取",         "是" if cfg["extract_mode"] == "combined" else "否"),
-        ("輸出語言",         cfg["output_language"] or "與小說相同"),
         ("角色卡模板",       cfg["card_template"]),
+        ("開場白風格",       "、".join(_GREETING_STYLE_DESC[k] for k in cfg["greeting_styles"])),
         ("世界書模板",       cfg["worldbook_template"]),
         ("別名合併",         "開啟" if cfg["alias_merge"] else "關閉"),
         ("次要角色門檻",      str(cfg["minor_role_threshold"])),
