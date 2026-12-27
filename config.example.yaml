@@ -26,10 +26,9 @@ debug_mode: true
 # ===== 分段設定 =====
 
 # 每個 chunk 的最大字元數
-# 建議設定為你的模型上下文上限減去 1000~2000
-# 例如：模型支援 32k context → 設 30000
-#       模型支援 1M context 且你的小說是短篇 → 直接設成 900000，讓整本變一個 chunk
-max_chunk_chars: 900000
+# 一次讀太多，模型容易漏掉中段的內容，30000 左右對多數模型較穩定
+# 模型夠強且想整本一次處理的短篇，可設成 200000 以上，並把 extract_template 改為 single
+max_chunk_chars: 30000
 
 # 自定義章節識別正則（選填）
 # 留空則使用內建規則（支援「第X章」「第X回」「Chapter X」等常見格式）
@@ -159,6 +158,10 @@ worldbook_template: "narrative"
 # worldbook_type_whitelist: ["rule", "item"]
 worldbook_type_whitelist: []
 
+# 合併同義條目：讓模型判斷「天京城」和「天京」這類名稱是不是同一個東西
+# 使用的模型與每批數量和角色別名相同（alias_merge_model、alias_merge_batch_size）
+worldbook_merge: true
+
 # 條目優先順序，對應 SillyTavern 的 Order 欄位
 # 數字越大越優先：世界書預算不足時先保留，且插入位置更靠近對話末端
 # 預設：rule(100) > item(90) > faction(80) > location(70) > event(60) > other(50)
@@ -189,9 +192,8 @@ alias_merge_batch_size: 50
 # 次要角色門檻：合併別名後，出現次數（被擷取到的條目總數）低於此值的角色，
 # 會被移到 data/roles_json_minor/ 資料夾，不自動生成角色卡
 # 設為 0 → 停用篩選，所有角色都生成卡片
-# ⚠️ 注意：整本小說只有一個 chunk 時，所有角色出現次數都是 1，
-#          建議在這種情況下改成 0 或 1
-minor_role_threshold: 0
+# 整本小說只有一個 chunk 時每個角色都只出現一次，會自動停用篩選
+minor_role_threshold: 2
 
 
 # ===== 角色卡細項設定 =====

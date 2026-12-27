@@ -8,6 +8,7 @@
 # 功能：
 #   - 白名單篩選（只處理指定 type）
 #   - 同名條目合併（直接拼接原始資料，保留語境差異）
+#   - 同義條目合併（如「天京城」和「天京」，由模型判斷）
 #   - 02b keywords 為基礎，模型補充修正
 #   - 條目級斷點續傳（key = type_條目名稱）
 #   - 按 type 分檔輸出（{novel_title}_地點.json 等）
@@ -27,6 +28,7 @@ import time
 from collections import defaultdict
 from pathlib import Path
 
+from core.aliases import build_alias_map
 from core.config import get, load_config, max_tokens_for, require_settings
 from core.errors import StepError
 from core.file_utils import (
@@ -36,7 +38,7 @@ from core.file_utils import (
 from core.api_client import (
     make_analyze_client, call_api, parse_json_response,
 )
-from core.prompts import build_worldbook_messages
+from core.prompts import build_world_merge_messages, build_worldbook_messages
 from core.progress import ProgressTracker
 import core.logger as log
 
@@ -181,7 +183,84 @@ def apply_whitelist(
 
 
 # ============================================================
-#  第三步：生成單一條目
+#  第三步：合併同義條目
+# ============================================================
+
+def merge_synonyms(collected: dict[str, dict], cache_path: Path) -> dict[str, dict]:
+    """
+    合併同一類型中名稱不同、但指向同一個東西的條目。
+
+    判斷結果會存檔，重跑時只詢問新出現的名稱。除了省費用，
+    也避免每次判斷略有出入，導致已生成的條目又被重做。
+    """
+    cache: dict[str, dict[str, str]] = {}
+    if cache_path.exists():
+        try:
+            cache = read_json(cache_path)
+        except (OSError, ValueError) as e:
+            log.warning(f"合併紀錄讀取失敗，將重新判斷：{e}")
+
+    by_type: dict[str, list[dict]] = defaultdict(list)
+    for entry in collected.values():
+        by_type[entry["type"]].append(entry)
+
+    merged: dict[str, dict] = {}
+    for entry_type, entries in by_type.items():
+        entries = sorted(entries, key=lambda e: len(e["raw_contents"]), reverse=True)
+        by_name = {e["name"]: e for e in entries}
+        profiles = {
+            name: {
+                "name":     name,
+                "keywords": e["keywords"][:5],
+                "content":  e["raw_contents"][0].split("\n", 1)[-1][:80],
+            }
+            for name, e in by_name.items()
+        }
+        alias_map, failed = build_alias_map(
+            list(by_name), profiles, build_world_merge_messages,
+            known=cache.get(entry_type),
+        )
+        # 判斷失敗的不記錄，下次重跑時再試
+        cache[entry_type] = {n: r for n, r in alias_map.items() if n not in failed}
+        write_json(cache_path, cache)
+
+        groups: dict[str, list[dict]] = defaultdict(list)
+        for name, root in alias_map.items():
+            groups[root].append(by_name[name])
+        for root, members in groups.items():
+            merged[_progress_key(entry_type, root)] = _join_entries(root, members)
+
+    if len(merged) < len(collected):
+        log.success(f"同義條目合併：{len(collected)} 個 → {len(merged)} 個")
+    return merged
+
+
+def _join_entries(name: str, members: list[dict]) -> dict:
+    """將同義條目併成一筆，資料依章節順序排列。"""
+    if len(members) == 1:
+        return members[0]
+    sources = sorted(
+        (
+            (chunk, content)
+            for m in members
+            for chunk, content in zip(m["source_chunks"], m["raw_contents"])
+        ),
+        key=lambda pair: (len(pair[0]), pair[0]),
+    )
+    synonyms = [m["name"] for m in members if m["name"] != name]
+    keywords = [name, *synonyms, *(k for m in members for k in m["keywords"])]
+    return {
+        "type":          members[0]["type"],
+        "name":          name,
+        "synonyms":      synonyms,
+        "keywords":      list(dict.fromkeys(keywords)),
+        "raw_contents":  [content for _, content in sources],
+        "source_chunks": [chunk for chunk, _ in sources],
+    }
+
+
+# ============================================================
+#  第四步：生成單一條目
 # ============================================================
 
 def generate_entry(
@@ -225,6 +304,8 @@ def generate_entry(
     # 沒有關鍵字的條目在 SillyTavern 永遠不會觸發，依序退回原始關鍵字、條目名稱
     kws = parsed.get("keywords")
     kws = [str(k).strip() for k in kws if k] if isinstance(kws, list) else []
+    if kws:  # 被合併掉的名稱也必須能觸發條目
+        kws = list(dict.fromkeys([*kws, *raw_entry.get("synonyms", [])]))
 
     return {
         "name":     str(parsed.get("name") or raw_entry["name"]),
@@ -235,7 +316,7 @@ def generate_entry(
 
 
 # ============================================================
-#  第四步：組裝 SillyTavern lorebook 格式
+#  第五步：組裝 SillyTavern lorebook 格式
 # ============================================================
 
 def _build_lorebook_entry(uid: int, entry: dict, order: int) -> dict:
@@ -361,8 +442,13 @@ def main():
     else:
         log.info("白名單為空，處理全部 type")
 
-    # ── 第三步：生成條目（含斷點續傳）─────────────────────
-    log.section(f"第三步：生成世界書條目（共 {len(collected)} 個）")
+    # ── 第三步：合併同義條目 ───────────────────────────────
+    if get("worldbook_merge", True):
+        log.section("第三步：合併同義條目")
+        collected = merge_synonyms(collected, wb_output_dir / "_merge_cache.json")
+
+    # ── 第四步：生成條目（含斷點續傳）─────────────────────
+    log.section(f"第四步：生成世界書條目（共 {len(collected)} 個）")
 
     # 已生成條目的快取必須長期保留：重跑時只會生成缺少的條目，
     # 輸出檔則由快取中的全部條目重新組成
@@ -420,8 +506,8 @@ def main():
 
         time.sleep(sleep_interval)
 
-    # ── 第四步：按 type 分檔輸出 ───────────────────────────
-    log.section("第四步：輸出世界書檔案")
+    # ── 第五步：按 type 分檔輸出 ───────────────────────────
+    log.section("第五步：輸出世界書檔案")
 
     # 按 type 分組
     by_type: dict[str, list[dict]] = defaultdict(list)

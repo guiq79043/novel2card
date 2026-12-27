@@ -135,9 +135,8 @@ context，短篇小說完全可以整本一次處理：
 
 1.  `max_chunk_chars` 設為 `200000` 以上\
 2.  `extract_template` 改為 `single`\
-3.  `minor_role_threshold` 改為 `0` 或 `1`（見下方說明）
 
-以上三項在 `[s]` 設定引導裡都可以直接設定。
+以上兩項在 `[s]` 設定引導裡都可以直接設定。
 
 ------------------------------------------------------------------------
 
@@ -178,10 +177,11 @@ global_hint: |
 ```{=html}
 </summary>
 ```
-程式在合併別名之後，根據 `minor_role_threshold` 判斷次要角色。整本小說只有一個 chunk 時，所有角色出現次數都是
-1，因此全部會被歸類到 `data/roles_json_minor/`，不自動生成卡片。
+程式在合併別名之後，把出現次數低於 `minor_role_threshold`（預設
+2）的角色歸類到 `data/roles_json_minor/`，不自動生成卡片。整本小說只有一個
+chunk 時不會篩選。
 
-解決方法： - 把 `minor_role_threshold` 改成 `0` 或 `1`\
+解決方法： - 把 `minor_role_threshold` 改成 `0`（不篩選）\
 - 或者跑完後手動把 `data/roles_json_minor/` 裡想要的角色移回
 `data/roles_json/`，再單獨跑步驟 5
 

@@ -226,10 +226,19 @@ class PipelineCase(unittest.TestCase):
     # ---------- 別名 ----------
 
     def write_roles(self, counts):
+        # 每次出現放在不同的 chunk
         d = Path("data/responses/characters")
         d.mkdir(parents=True, exist_ok=True)
-        chars = [{"name": n} for n, c in counts.items() for _ in range(c)]
-        (d / "chunk_001.json").write_text(json.dumps({"chunk": "chunk_001", "characters": chars}))
+        for i in range(max(counts.values())):
+            chunk = f"chunk_{i + 1:03d}"
+            chars = [{"name": n} for n, c in counts.items() if c > i]
+            (d / f"{chunk}.json").write_text(json.dumps({"chunk": chunk, "characters": chars}))
+
+    def test_single_chunk_ignores_threshold(self):
+        self.configure(alias_merge=False, minor_role_threshold=2)
+        self.write_roles({"林夜": 1, "路人": 1})
+        merge.main()
+        self.assertEqual(set(read_json("data/roles_json/character_stats.json")), {"林夜", "路人"})
 
     def test_threshold_applies_after_alias_merge(self):
         self.configure(minor_role_threshold=3)
@@ -314,7 +323,7 @@ class PipelineCase(unittest.TestCase):
 
     def test_worldbook_rerun_keeps_finished_entries(self):
         self.write_entries(("location", "A"), ("location", "B"), ("location", "C"), ("rule", "R"))
-        self.configure(retry_limit=1)
+        self.configure(retry_limit=1, worldbook_merge=False)
 
         def reply(b, fail):
             name = user_text(b).split("名稱：")[1].split("\n")[0]
@@ -335,6 +344,33 @@ class PipelineCase(unittest.TestCase):
         self.assertNotIn("insertion_order", entries["0"])
         self.assertIs(entries["0"]["disable"], False)
         self.assertGreater(self.book("規則")["0"]["order"], entries["0"]["order"])
+
+    def test_worldbook_synonyms_are_merged_and_remembered(self):
+        def reply(b):
+            text = user_text(b)
+            if "<設定清單>" in text:
+                rest = [json.loads(l)["name"] for l in
+                        text.split("<設定清單>\n")[1].split("\n</設定清單>")[0].splitlines()]
+                rest = [n for n in rest if n not in ("天京城", "天京")]
+                return ok([{"canonical": "天京城", "aliases": ["天京"]},
+                           *({"canonical": n, "aliases": []} for n in rest)])
+            name = text.split("名稱：")[1].split("\n")[0]
+            return ok({"name": name, "keywords": [name], "content": "內容"})
+        FakeAPI.reply = reply
+        self.write_entries(("location", "天京"), ("location", "天京城"), ("location", "北山"), ("rule", "天京"))
+        make_book.main()
+        self.assertEqual([e["key"] for e in self.book("地點").values()], [["天京城", "天京"], ["北山"]])
+        self.assertEqual(len(self.book("規則")), 1)  # 不同類型不合併
+
+        count = len(FakeAPI.requests)
+        make_book.main()
+        self.assertEqual(len(FakeAPI.requests), count)
+
+        # 新增條目時：判斷一次、生成一次，已完成的不重做
+        self.write_entries(("location", "天京"), ("location", "天京城"), ("location", "北山"),
+                           ("rule", "天京"), ("location", "南海"))
+        make_book.main()
+        self.assertEqual(len(FakeAPI.requests), count + 2)
 
     # ---------- 擷取方式與提示詞 ----------
 

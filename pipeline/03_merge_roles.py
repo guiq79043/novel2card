@@ -12,19 +12,15 @@
 #   data/roles_json_minor/{名字}.json   ← 次要角色（手動移回才生成卡片）
 #   data/roles_json/character_stats.json ← 統計資料（debug 用）
 
-import time
 from collections import defaultdict
 from pathlib import Path
 
-from core.config import get, load_config, max_tokens_for, require_settings
+from core.aliases import build_alias_map
+from core.config import get, load_config
 from core.errors import StepError
 from core.file_utils import (
     read_json, write_json, list_files,
     safe_filename, ensure_dirs,
-)
-from core.api_client import (
-    make_extract_client, make_analyze_client,
-    call_api, parse_json_response,
 )
 from core.prompts import build_alias_messages
 import core.logger as log
@@ -96,128 +92,6 @@ def build_profiles(raw: dict[str, list]) -> dict[str, dict]:
             "identity": "；".join(dict.fromkeys(clues[:1] + clues[-1:])),
         }
     return profiles
-
-
-def detect_aliases_batch(
-    profiles: list[dict],
-    client,
-    model: str,
-    analyze_client,
-    pro_model: str,
-    thinking_mode,
-    max_tokens: int | None,
-) -> list[dict] | None:
-    """
-    送一批角色給模型判斷別名關係。
-    回傳 [{"canonical": ..., "aliases": [...]}, ...] 或 None（失敗）。
-    """
-    raw = call_api(
-        client=client,
-        model=model,
-        messages=build_alias_messages(profiles),
-        temperature=0.1,   # 低溫度，減少模型隨機合併
-        max_tokens=max_tokens,
-        thinking_mode=thinking_mode,
-    )
-
-    if raw is None:
-        return None
-
-    parsed = parse_json_response(
-        raw, analyze_client, pro_model,
-        accept=lambda d: isinstance(d, list) and bool(d) and all(
-            isinstance(g, dict) and "canonical" in g for g in d
-        ),
-    )
-    if not isinstance(parsed, list):
-        log.warning("別名判斷：模型回傳格式異常，此批次跳過合併")
-        return None
-
-    return parsed
-
-
-def _apply_groups(result: list, batch: list[str], alias_map: dict[str, str]):
-    """
-    將一批判斷結果併入 alias_map。
-
-    只採用批次中真實存在的名字，忽略模型自行編造的；
-    同一個名字被放進多個群組時以第一次為準，避免把兩個角色串在一起。
-    """
-    known = set(batch)
-    used: set[str] = set()
-
-    for group in result:
-        if not isinstance(group, dict):
-            continue
-        aliases = group.get("aliases")
-        candidates = [group.get("canonical")] + (aliases if isinstance(aliases, list) else [])
-
-        members: list[str] = []
-        for raw_name in candidates:
-            name = str(raw_name or "").strip()
-            if name in known and name not in used:
-                used.add(name)
-                members.append(name)
-        if not members:
-            continue
-
-        # members[0] 是模型選的主名（不存在時為第一個有效別名）
-        canonical = alias_map[members[0]]
-        merged_roots = {alias_map[m] for m in members}
-        for name, root in alias_map.items():
-            if root in merged_roots:
-                alias_map[name] = canonical
-
-
-def build_alias_map(
-    names: list[str],
-    profiles: dict[str, dict],
-    client,
-    model: str,
-    analyze_client,
-    pro_model: str,
-    thinking_mode,
-    max_tokens: int | None,
-    batch_size: int,
-    sleep_interval: float,
-) -> dict[str, str]:
-    """
-    分批對所有名字進行別名判斷，
-    回傳 {任意名字: 主名} 的對應表。
-
-    names 應依重要性（出現次數）由高到低排序。從第二批起會附上
-    前面最重要的主名一起判斷，否則跨批次的別名永遠不會被合併。
-    """
-    alias_map: dict[str, str] = {name: name for name in names}
-
-    batches = [names[i:i+batch_size] for i in range(0, len(names), batch_size)]
-    log.info(f"別名判斷：{len(names)} 個名字，分 {len(batches)} 批處理")
-
-    for i, new_names in enumerate(log.progress(batches, desc="別名判斷", unit="批"), 1):
-        seen = names[:(i - 1) * batch_size]
-        anchors = list(dict.fromkeys(alias_map[n] for n in seen))[:batch_size]
-        batch = anchors + new_names
-        log.debug(f"第 {i}/{len(batches)} 批（{len(batch)} 個名字）")
-
-        result = detect_aliases_batch(
-            profiles=[profiles[n] for n in batch],
-            client=client,
-            model=model,
-            analyze_client=analyze_client,
-            pro_model=pro_model,
-            thinking_mode=thinking_mode,
-            max_tokens=max_tokens,
-        )
-
-        if result is None:
-            log.warning(f"第 {i} 批別名判斷失敗，此批名字各自獨立保留")
-        else:
-            _apply_groups(result, batch, alias_map)
-
-        if i < len(batches):
-            time.sleep(sleep_interval)
-
-    return alias_map
 
 
 # ============================================================
@@ -297,39 +171,7 @@ def main():
 
     # 設定
     alias_merge      = get("alias_merge", True)
-    alias_model_key  = get("alias_merge_model", "extract")  # "extract" | "analyze"
-    batch_size       = int(get("alias_merge_batch_size", 50))
-    threshold        = int(get("minor_role_threshold", 3))
-    sleep_interval   = float(get("api_sleep_interval", 2))
-
-    # 模型設定
-    model     = get("model")
-    pro_model = get("pro_model")
-    thinking_mode = get("extract_thinking_mode", "auto")
-    if thinking_mode in ("false", False):
-        thinking_mode = False
-
-    require_settings(
-        "api_key", "api_base", "model",
-        "pro_api_key", "pro_api_base", "pro_model",
-    )
-
-    # 別名判斷用哪個模型
-    if alias_model_key == "analyze":
-        alias_client = make_analyze_client()
-        alias_model  = pro_model
-        alias_thinking = get("analyze_thinking_mode", "auto")
-        if alias_thinking in ("false", False):
-            alias_thinking = False
-        log.info("別名判斷：使用高性能模型")
-    else:
-        alias_client = make_extract_client()
-        alias_model  = model
-        alias_thinking = thinking_mode
-        log.info("別名判斷：使用性價比模型")
-
-    # 高性能模型客戶端（JSON 修復用）
-    analyze_client = make_analyze_client()
+    threshold        = int(get("minor_role_threshold", 2))
 
     if not char_response_dir.exists():
         raise StepError(f"找不到 {char_response_dir}，請先執行步驟 02a 擷取角色資料")
@@ -349,20 +191,7 @@ def main():
     names = sorted(raw, key=lambda n: len(raw[n]), reverse=True)
 
     if alias_merge:
-        alias_map = build_alias_map(
-            names=names,
-            profiles=build_profiles(raw),
-            client=alias_client,
-            model=alias_model,
-            analyze_client=analyze_client,
-            pro_model=pro_model,
-            thinking_mode=alias_thinking,
-            max_tokens=max_tokens_for(
-                "analyze" if alias_model_key == "analyze" else "extract"
-            ),
-            batch_size=batch_size,
-            sleep_interval=sleep_interval,
-        )
+        alias_map, _ = build_alias_map(names, build_profiles(raw), build_alias_messages)
         merged = merge_by_alias(raw, alias_map)
 
         # 統計合併結果
@@ -377,6 +206,11 @@ def main():
 
     # ── 第三步：次要角色篩選 ───────────────────────────────
     log.section("第三步：次要角色篩選")
+    chunk_count = len(list_files(char_response_dir, "*.json"))
+    if threshold > 1 and chunk_count == 1:
+        # 只有一個 chunk 時每個角色都只會出現一次，門檻沒有意義
+        log.info("全文只有一個 chunk，不篩選次要角色")
+        threshold = 0
     major, minor = split_minor_roles(merged, threshold)
     log.info(f"主要角色：{len(major)} 個｜次要角色：{len(minor)} 個")
 

@@ -505,9 +505,9 @@ def run_setup():
     # ── [4/8] 分段設定 ─────────────────────────────────────
     print()
     print(cyan("  [4/8] 分段設定"))
-    print(dim("  建議設為模型上下文上限減 1000~2000"))
+    print(dim("  一次讀太多，模型容易漏掉中段內容；除非模型很強，否則建議維持 30000 左右"))
     print(dim("  短篇整本一次處理：設 200000 以上，再搭配 single 擷取模板"))
-    cfg["max_chunk_chars"] = _ask_int("每段最大字元數", 32767, 1000, 2000000)
+    cfg["max_chunk_chars"] = _ask_int("每段最大字元數", 30000, 1000, 2000000)
 
     # ── [5/8] 模板選擇 ─────────────────────────────────────
     print()
@@ -569,8 +569,8 @@ def run_setup():
 
     print()
     print(dim("  次要角色門檻：出現次數低於此值的角色不自動生成卡片"))
-    print(dim("  ⚠️  整本小說只有一個 chunk 時，建議設為 0 或 1"))
-    cfg["minor_role_threshold"] = _ask_int("次要角色門檻（0 = 停用篩選）", 3, 0, 100)
+    print(dim("  整本小說只有一個 chunk 時不會篩選"))
+    cfg["minor_role_threshold"] = _ask_int("次要角色門檻（0 = 停用篩選）", 2, 0, 100)
 
     # ── [7/8] 世界書設定 ───────────────────────────────────
     print()
@@ -583,6 +583,7 @@ def run_setup():
         default=[],
     )
     cfg["worldbook_type_whitelist"] = wb_whitelist
+    cfg["worldbook_merge"] = _ask_bool("合併同義的世界書條目（如「天京城」和「天京」）", True)
 
     cfg["worldbook_insertion_order"] = {
         "rule": 100, "item": 90, "faction": 80,

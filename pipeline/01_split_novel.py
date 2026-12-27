@@ -140,7 +140,7 @@ def main():
     config    = load_config()
     input_file = Path(get("input_file", "a.txt"))
     output_dir = Path(get("chunk_output_dir", "data/chunks"))
-    max_chars  = int(get("max_chunk_chars", 32767))
+    max_chars  = int(get("max_chunk_chars", 30000))
     mapping_file = Path(get("mapping_file", "data/chunks/mapping.json"))
 
     # 檢查輸入檔案

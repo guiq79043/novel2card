@@ -224,16 +224,45 @@ _ALIAS_TASK = """\
 - canonical 寫這個人的本名，aliases 寫同組其他的 name，沒有就填 []"""
 
 
+_GROUP_FORMAT = """\
+格式：
+[
+  {"canonical": "主要名稱", "aliases": ["同組的其他 name"]},
+  {"canonical": "沒有同義名稱的", "aliases": []}
+]"""
+
+
 def build_alias_messages(profiles: list[dict]) -> list[dict]:
     """profiles：[{"name", "aliases", "identity"}, ...]"""
     listing = "\n".join(json.dumps(p, ensure_ascii=False) for p in profiles)
     user = (
         f"<角色清單>\n{listing}\n</角色清單>\n\n"
         f"{_ALIAS_TASK}\n\n{_JSON_RULES}\n\n"
-        '格式：\n[\n  {"canonical": "本名", "aliases": ["同一人的其他 name"]},\n'
-        '  {"canonical": "沒有別名的角色", "aliases": []}\n]'
+        f"{_GROUP_FORMAT}"
     )
     return _messages(_system(_ALIAS_SYSTEM), user)
+
+
+_WORLD_MERGE_TASK = """\
+請把指向同一個東西的 name 歸為一組：
+- 全名、簡稱、別稱算同一個，例如「天京城」和「天京」
+- 一個包含另一個，不算同一個，例如「天京城」和「天京城的皇宮」
+- 不同時間發生的事件，不算同一個
+- 不確定就不要合併
+- 只能用清單裡的 name，每個 name 都要出現，而且只出現一次
+- canonical 寫最完整的名稱，aliases 寫同組其他的 name，沒有就填 []"""
+
+
+def build_world_merge_messages(profiles: list[dict]) -> list[dict]:
+    """profiles：[{"name", "keywords", "content"}, ...]，應為同一類型的條目"""
+    listing = "\n".join(json.dumps(p, ensure_ascii=False) for p in profiles)
+    user = (
+        f"<設定清單>\n{listing}\n</設定清單>\n\n"
+        f"{_WORLD_MERGE_TASK}\n\n{_JSON_RULES}\n\n{_GROUP_FORMAT}"
+    )
+    return _messages(
+        _system("你負責找出小說設定清單中，哪些名稱其實是同一個東西。"), user
+    )
 
 
 # ============================================================
