@@ -1,3 +1,4 @@
-openai>=1.0.0
+# 請只使用純 Python 套件：Termux 沒有 Rust / C 擴充的現成安裝檔，需要現場編譯
+# （pyyaml 的 C 加速是選用的，沒有編譯環境時會自動略過）
 tqdm>=4.0.0
 pyyaml>=6.0.0

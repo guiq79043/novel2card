@@ -7,11 +7,10 @@ import json
 import time
 from typing import Any, Callable
 
-from openai import OpenAI, APIStatusError
-
 import core.logger as log
 import core.usage as usage
 from core.config import get, max_tokens_for
+from core.http_client import ApiError, ChatClient
 from core.prompts import build_repair_messages
 
 
@@ -54,7 +53,7 @@ def _rescue_json_scan(raw: str, accept: Callable[[Any], bool]) -> Any:
     return None
 
 
-def _rescue_json_model(raw: str, client: OpenAI, model: str) -> Any:
+def _rescue_json_model(raw: str, client: ChatClient, model: str) -> Any:
     """第二層搶救：讓高性能模型重新格式化損壞的 JSON。"""
     log.warning("JSON 掃描搶救失敗，嘗試呼叫模型修復...")
 
@@ -76,7 +75,7 @@ def _rescue_json_model(raw: str, client: OpenAI, model: str) -> Any:
 
 def parse_json_response(
     raw: str,
-    client: OpenAI,
+    client: ChatClient,
     pro_model: str,
     accept: Callable[[Any], bool],
 ) -> Any:
@@ -117,13 +116,12 @@ def parse_json_response(
 #  API 客戶端工廠
 # ============================================================
 
-def make_client(api_key: str, api_base: str) -> OpenAI:
+def make_client(api_key: str, api_base: str) -> ChatClient:
     """建立 OpenAI 相容客戶端"""
-    # 重試統一由 call_api 處理，關閉 SDK 內建重試避免次數相乘
-    return OpenAI(api_key=api_key, base_url=api_base, max_retries=0)
+    return ChatClient(api_key, api_base)
 
 
-def make_extract_client() -> OpenAI:
+def make_extract_client() -> ChatClient:
     """建立資料擷取用客戶端（性價比模型）"""
     return make_client(
         api_key=get("api_key"),
@@ -131,7 +129,7 @@ def make_extract_client() -> OpenAI:
     )
 
 
-def make_analyze_client() -> OpenAI:
+def make_analyze_client() -> ChatClient:
     """建立資料分析用客戶端（高性能模型）"""
     return make_client(
         api_key=get("pro_api_key"),
@@ -186,7 +184,7 @@ class _LoopGuard:
                 raise ValueError("模型陷入重複輸出，已提前中止")
 
 
-def _stream_once(client: OpenAI, params: dict) -> str:
+def _stream_once(client: ChatClient, params: dict, timeout: float) -> str:
     """
     發出一次串流請求，回傳完整的 content。
 
@@ -196,25 +194,26 @@ def _stream_once(client: OpenAI, params: dict) -> str:
     content, reasoning = _LoopGuard(), _LoopGuard()
     finish_reason = None
     reported = None
+    started = False
 
-    with client.chat.completions.create(stream=True, **params) as stream:
-        try:
-            for chunk in stream:
-                reported = getattr(chunk, "usage", None) or reported
-                if not chunk.choices:
-                    continue
-                choice = chunk.choices[0]
-                if choice.delta is not None:
-                    # DeepSeek 等模型把思考過程放在獨立欄位，不屬於回答
-                    thought = getattr(choice.delta, "reasoning_content", None)
-                    if thought:
-                        reasoning.add(thought)
-                    if choice.delta.content:
-                        content.add(choice.delta.content)
-                if choice.finish_reason:
-                    finish_reason = choice.finish_reason
-        finally:
-            # 中途中斷的請求同樣會被計費，也要記錄
+    stream = client.stream(params, timeout)
+    try:
+        for event in stream:
+            started = True
+            reported = event.get("usage") or reported
+            if not event.get("choices"):
+                continue
+            choice = event["choices"][0]
+            delta = choice.get("delta") or {}
+            # DeepSeek 等模型把思考過程放在獨立欄位，不屬於回答
+            if delta.get("reasoning_content"):
+                reasoning.add(delta["reasoning_content"])
+            if delta.get("content"):
+                content.add(delta["content"])
+            finish_reason = choice.get("finish_reason") or finish_reason
+    finally:
+        stream.close()
+        if started:  # 中途中斷的請求同樣會被計費，也要記錄
             usage.record(params["model"], reported)
 
     if finish_reason == "length":
@@ -232,7 +231,7 @@ def _stream_once(client: OpenAI, params: dict) -> str:
 
 
 def call_api(
-    client: OpenAI,
+    client: ChatClient,
     model: str,
     messages: list[dict],
     *,
@@ -252,7 +251,7 @@ def call_api(
     """
     retry_limit = max(1, int(get("retry_limit", 3)))
     params = dict(
-        model=model, messages=messages, timeout=timeout,
+        model=model, messages=messages,
         temperature=temperature,
         stream_options={"include_usage": True},  # 回報 token 用量與快取命中
     )
@@ -265,7 +264,7 @@ def call_api(
     attempt = 1
     while True:
         try:
-            content = _stream_once(client, params)
+            content = _stream_once(client, params, timeout)
             if thinking_mode not in (False, "false"):
                 content = _strip_think_tags(content)
             content = content.strip()
@@ -279,20 +278,22 @@ def call_api(
 
         except Exception as e:
             err_str = str(e)
-            status = e.status_code if isinstance(e, APIStatusError) else None
+            status = e.status if isinstance(e, ApiError) else None
 
             # 例如 Claude 4.7 以後的模型不接受 temperature，拿掉後立即重送
-            rejected = next(
-                (n for n in _OPTIONAL_PARAMS if n in params and n in err_str), None
-            )
-            if status in (400, 422) and rejected:
+            rejected = None
+            if status in (400, 422):
+                rejected = next(
+                    (n for n in _OPTIONAL_PARAMS if n in params and n in e.body), None
+                )
+            if rejected:
                 log.info(f"{model} 不接受 {rejected} 參數，已略過")
                 _unsupported.add((model, rejected))
                 del params[rejected]
                 continue
 
-            if status in _FATAL_STATUS:
-                log.error(f"API 拒絕請求（{status}），請檢查設定：{err_str}")
+            if status in _FATAL_STATUS or getattr(e, "fatal", False):
+                log.error(f"API 請求無法完成，請檢查設定：{err_str}")
                 return None
             if attempt >= retry_limit:
                 log.error(f"API 呼叫失敗（第 {attempt} 次，已達上限）：{err_str}")

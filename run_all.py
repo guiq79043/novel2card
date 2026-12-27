@@ -721,8 +721,7 @@ def run_init():
     print(cyan("  [1/4] 環境檢查"))
     missing_pkgs = []
     for pkg, import_name in [
-        ("openai",   "openai"),
-        ("yaml",     "yaml"),
+        ("pyyaml",   "yaml"),
         ("tqdm",     "tqdm"),
     ]:
         try:

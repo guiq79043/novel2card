@@ -42,15 +42,15 @@ def step(name: str):
             log.info("本次消耗：\n" + "\n".join(format_usage(_run)))
 
 
-def record(model: str, usage):
-    """記錄一次請求。usage 為 API 回傳的用量物件，None 代表沒有回報。"""
+def record(model: str, usage: dict | None):
+    """記錄一次請求。usage 為 API 回傳的用量 dict，None 代表沒有回報。"""
     counts = dict.fromkeys(_FIELDS, 0)
     counts["requests"] = 1
-    if usage is None:
+    if not usage:
         counts["unreported"] = 1
     else:
-        counts["input"]  = usage.prompt_tokens or 0
-        counts["output"] = usage.completion_tokens or 0
+        counts["input"]  = usage.get("prompt_tokens") or 0
+        counts["output"] = usage.get("completion_tokens") or 0
         counts["cached"] = _cached_tokens(usage)
 
     total = load()
@@ -64,12 +64,11 @@ def record(model: str, usage):
         log.warning(f"消耗統計寫入失敗：{e}")
 
 
-def _cached_tokens(usage) -> int:
+def _cached_tokens(usage: dict) -> int:
     """快取命中數的欄位各家不同：DeepSeek 有專屬欄位，其餘多沿用 OpenAI 格式。"""
-    cached = getattr(usage, "prompt_cache_hit_tokens", None)
+    cached = usage.get("prompt_cache_hit_tokens")
     if cached is None:
-        details = getattr(usage, "prompt_tokens_details", None)
-        cached = getattr(details, "cached_tokens", None)
+        cached = (usage.get("prompt_tokens_details") or {}).get("cached_tokens")
     return cached or 0
 
 

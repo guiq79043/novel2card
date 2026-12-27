@@ -28,6 +28,10 @@ pip install -r requirements.txt
 ```
 
 > 需要 Python 3.10+，Termux 也可以跑
+>
+> 只需要 `tqdm` 和 `pyyaml`，都不必編譯。API 連線由
+> `core/http_client.py` 用標準庫實作，刻意不使用 `openai`
+> 套件（它的依賴含 Rust，在 Termux 上很難安裝），修改時請維持這個原則。
 
 ### 2. 準備模型 API
 
