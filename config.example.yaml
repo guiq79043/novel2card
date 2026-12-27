@@ -126,6 +126,12 @@ focus_characters: []
 #   同樣能利用前綴快取，也可以事後再開啟，已完成的擷取不會重跑
 track_changes: false
 
+# 擷取角色這樣做的原因，避免聊天時動機被簡化成「傲嬌」「善良」之類的標籤（false = 不使用）
+#   每段會再多一次請求，並分清楚是原文寫明、角色自己說的、推測的，還是沒有說明
+#   角色卡的性格後面會多 3～6 條「因為…，所以…」，約 300 字，每輪聊天也會多送這些
+#   範圍和補跑方式與 track_changes 相同，兩者可以一起開
+track_motives: false
+
 # 角色卡的時間點：只使用第幾段以前（含）的資料，0 = 全部（故事最後的狀態）
 #   例如 5 → 用 chunk_001～005 製作，檔名加上「_第5段」，可以和其他時間點的卡片並存
 #   每段包含哪些章節請看 data/chunks/mapping.json
@@ -309,6 +315,12 @@ changes_response_dir:  "data/responses/changes"
 changes_raw_dir:       "data/raw_responses/changes"
 changes_bad_dir:       "data/bad_chunks/changes"
 changes_progress_file: "data/progress_changes.json"
+
+# 動機擷取的輸出路徑
+motives_response_dir:  "data/responses/motives"
+motives_raw_dir:       "data/raw_responses/motives"
+motives_bad_dir:       "data/bad_chunks/motives"
+motives_progress_file: "data/progress_motives.json"
 
 # 消耗統計
 usage_file:          "data/usage.json"

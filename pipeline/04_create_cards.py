@@ -23,9 +23,10 @@ from core.api_client import (
     parse_json_response,
 )
 from core.prompts import (
-    CHARACTER_FIELDS, CHARACTER_LIST_FIELDS, build_card_messages,
+    CHARACTER_FIELDS, CHARACTER_LIST_FIELDS, MOTIVES_NOTE, build_card_messages,
     build_greeting_messages, build_polish_messages, greeting_styles,
 )
+from core.language import script_of
 from core.polish import apply_rewrites, find_issues, parse_rewrites, strip_drafts
 import core.logger as log
 import core.parallel as parallel
@@ -143,9 +144,9 @@ def build_draft_card(character_name: str, entries: list, novel_title: str) -> di
         if len(lines) > 1:
             raw_parts.append("\n".join(lines))
 
-    timeline = change_lines(entries)
-    if timeline:
-        raw_parts.append("【狀態變化】\n" + "\n".join(timeline))
+    for field, label in (("changes", "狀態變化"), ("motives", "動機")):
+        if lines := timeline(entries, field):
+            raw_parts.append(f"【{label}】\n" + "\n".join(lines))
 
     raw_description = "\n\n".join(raw_parts) if raw_parts else "（無原始資料）"
 
@@ -188,9 +189,11 @@ def build_character_summary(entries: list, character_name: str) -> str:
         if len(lines) > 1:
             parts.append("\n".join(lines))
 
-    timeline = change_lines(entries)
-    if timeline:
-        parts.append("=== 狀態變化（由先到後，最後的是現在） ===\n" + "\n".join(timeline))
+    for field, label in (
+        ("changes", "狀態變化（由先到後，最後的是現在）"), ("motives", "動機（由先到後）"),
+    ):
+        if lines := timeline(entries, field):
+            parts.append(f"=== {label} ===\n" + "\n".join(lines))
 
     if not parts:
         return f"角色名稱：{character_name}\n（無詳細資料）"
@@ -198,12 +201,12 @@ def build_character_summary(entries: list, character_name: str) -> str:
     return f"角色名稱：{character_name}\n\n" + "\n\n".join(parts)
 
 
-def change_lines(entries: list) -> list[str]:
-    """將各段落的狀態變化依故事順序排成一條時間線。"""
+def timeline(entries: list, field: str) -> list[str]:
+    """將各段落的狀態變化（changes）或動機（motives）依故事順序排列。"""
     return [
-        f"- 段落 {i}：{change}"
+        f"- 段落 {i}：{text}"
         for i, entry in enumerate(entries, 1) if isinstance(entry, dict)
-        for change in entry.get("changes") or []
+        for text in entry.get(field) or []
     ]
 
 
@@ -223,7 +226,7 @@ def entries_until(entries: list, last_chunk: int) -> list:
 # ============================================================
 
 # 各欄位分到的篇幅比例。片段和台詞最能看出個性，分到最多
-_FIELD_WEIGHTS = {"moments": 3, "quotes": 2}
+_FIELD_WEIGHTS = {"moments": 3, "motives": 3, "quotes": 2}
 
 
 def _spread(texts: list[str], budget: int) -> set[int]:
@@ -245,7 +248,7 @@ def limit_entries(entries: list, max_chars: int) -> list:
     """
     # 每個欄位的所有內容：{欄位: [(第幾筆, 內容)]}。重複的只留最後一次，因為後面的狀態較新
     fields: dict[str, list[tuple[int, str]]] = {}
-    for field in ("aliases", *CHARACTER_FIELDS):
+    for field in ("aliases", *CHARACTER_FIELDS, "motives"):
         latest: dict[str, int] = {}
         for index, entry in enumerate(entries):
             value = entry.get(field) if isinstance(entry, dict) else None
@@ -280,8 +283,8 @@ def limit_entries(entries: list, max_chars: int) -> list:
         entry = dict(entry)
         for field in fields:
             value = entry.get(field)
-            if field == "aliases" or field in CHARACTER_LIST_FIELDS:
-                values = value if isinstance(value, list) else [value]
+            if field in ("aliases", "motives") or field in CHARACTER_LIST_FIELDS:
+                values = value if isinstance(value, list) else [value] if value else []
                 entry[field] = [v for v in values if (field, index, str(v)) in keep]
             elif (field, index, str(value)) not in keep:
                 entry[field] = ""
@@ -347,7 +350,8 @@ def process_single_character(
         client=client,
         model=pro_model,
         messages=build_card_messages(
-            character_name, summary, bool(change_lines(entries)), source
+            character_name, summary, bool(timeline(entries, "changes")), source,
+            bool(timeline(entries, "motives")),
         ),
         temperature=0.5,
         max_tokens=max_tokens_for("analyze"),
@@ -369,6 +373,16 @@ def process_single_character(
 
     if not validate_and_patch(parsed, character_name):
         return None
+
+    motivation = parsed.get("motivation") or []
+    if isinstance(motivation, str):
+        motivation = motivation.splitlines()
+    motivation = [line for m in motivation if (line := _safe_str(m).strip().lstrip("-• "))]
+    # 模型可能把格式範例照抄回來
+    motivation = [f"- {line}" for line in motivation if "小時候挨過餓" not in line or "挨過餓" in source]
+    if motivation:
+        note = MOTIVES_NOTE.get(script_of(source), MOTIVES_NOTE["traditional"])
+        parsed["personality"] = f"{_safe_str(parsed['personality']).strip()}\n\n" + "\n".join([*motivation, note])
 
     card = build_chara_card_v3(parsed, novel_title, creator)
     data = card["data"]

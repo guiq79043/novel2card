@@ -197,6 +197,22 @@ _CHANGES_SCHEMA = """\
 }"""
 
 
+_MOTIVES_SCHEMA = """\
+{
+  "characters": [
+    {
+      "name": "本名",
+      "motives": [
+        {"action": "做了什麼", "reason": "為什麼這樣做", "basis": "原文寫明"}
+      ]
+    }
+  ]
+}"""
+
+# 動機的依據。分開記，才不會把嘴上的理由或模型的猜測當成事實
+MOTIVE_BASES = ("原文寫明", "角色自己說的", "從行動推測", "未說明")
+
+
 def _strings(value) -> set[str]:
     if isinstance(value, dict):
         return set().union(*(_strings(v) for v in value.values()))
@@ -208,7 +224,7 @@ def _strings(value) -> set[str]:
 # 範例裡的說明文字。較弱的模型可能原樣抄回來，擷取後要濾掉
 EXTRACT_PLACEHOLDERS = _strings(
     json.loads("{" + _CHARACTER_SCHEMA + "," + _WORLD_SCHEMA + "}")
-) | _strings(json.loads(_CHANGES_SCHEMA))
+) | _strings(json.loads(_CHANGES_SCHEMA)) | {"做了什麼", "為什麼這樣做"}
 
 
 def build_extract_messages(targets: tuple[str, ...], text: str) -> list[dict]:
@@ -274,6 +290,34 @@ def build_changes_messages(groups: list[list[str]], text: str) -> list[dict]:
         "- 依發生的先後排列，每句 40 字以內\n\n"
         f"{_JSON_RULES}沒有內容時填 []。\n\n"
         f"格式：\n{_CHANGES_SCHEMA}"
+    )
+    return _messages(_extract_system(text), user)
+
+
+def build_motives_messages(groups: list[list[str]], text: str) -> list[dict]:
+    """只擷取角色這樣做的原因。前綴同樣必須和其他擷取請求完全相同。"""
+    if groups:
+        task = f"請找出以上小說中，這些角色為什麼這樣做，其他人都不要寫：\n{_group_listing(groups)}"
+        name_rule = "name 照上面列出的寫"
+    else:
+        task = "請找出以上小說中，主要角色為什麼這樣做。"
+        name_rule = "name 寫本名。主角自稱「我」時，寫主角的姓名；不知道姓名就寫「敘事者」"
+    user = (
+        f"<小說>\n{text}\n</小說>\n\n"
+        f"{task}\n\n"
+        "動機（motives）：\n"
+        f"- {name_rule}\n"
+        "- action 挑最能看出這個人的選擇，優先挑：說的和做的不一樣、對自己沒好處還是做、不肯做某件事、對某個人特別不同\n"
+        "- reason 寫這個人自己的具體原因，要連到他經歷過的事、在意的人或害怕的事。不要寫「善良」「責任感」「嘴硬心軟」這種標籤\n"
+        "- basis 只能填這四種：\n"
+        "  原文寫明：敘述直接寫出原因\n"
+        "  角色自己說的：只是他嘴上的理由，不一定是真的\n"
+        "  從行動推測：沒有明說，但前後的言行有線索。reason 要寫出是什麼線索\n"
+        "  未說明：這個行為很反常，前後又找不到任何線索，才用這個。不要自己編原因\n"
+        "- 被催眠、附身或控制時做的事不是他的選擇，不要寫\n"
+        "- 每人最多 5 筆，每筆 60 字以內。普通的動作、問話、任何人都會做的事不用寫\n\n"
+        f"{_JSON_RULES}沒有內容時填 []。\n\n"
+        f"格式：\n{_MOTIVES_SCHEMA}"
     )
     return _messages(_extract_system(text), user)
 
@@ -380,6 +424,22 @@ _CHANGES_RULES = """\
 - 重要的轉變寫進 description，說明原因和留下的影響
 - 已經解除的催眠、附身、失憶、偽裝只當成經歷寫進 description。personality 只寫現在的樣子，不要寫被控制時的言行
 - 還沒解除的，原本的樣子和現在的表現都要寫"""
+
+# 有「動機」資料時才附上
+_MOTIVES_RULES = """\
+- 多寫一個欄位 motivation，寫 3～6 條，每條 80 字以內，照「因為…，所以…」的方式寫
+- 「因為」後面寫他經歷過的事、害怕的事、想要的東西、在意的人，要具體
+- 「所以」後面寫他現在會怎麼做，尤其是看起來矛盾、或別人勸也不會改的事
+- 不同段落要互相對照。同一個人、物品、數字在別的段落出現過，常常就是原因
+- 「角色自己說的」只是嘴上的理由。和真正的原因不同時，寫成「嘴上說…」
+- 對照不出原因的事不要寫進 motivation，不要編
+- 不要用「善良」「嘴硬心軟」「責任感」這種標籤，也不要只是重述劇情"""
+
+# 由程式接在 motivation 後面，一起放進 personality。模型知道動機後，容易讓角色一開口就剖析自己
+MOTIVES_NOTE = {
+    "traditional": "以上是 {{char}} 的內心，要從行動看出來。{{char}} 不會主動說明，被問到也不一定會承認。",
+    "simplified":  "以上是 {{char}} 的内心，要从行动看出来。{{char}} 不会主动说明，被问到也不一定会承认。",
+}
 
 # 開場白長度，主要開場白與替代開場白共用
 _GREETING_LENGTH = {"default": "150～300 字", "immersive": "300～500 字", "concise": "60～120 字"}
@@ -504,9 +564,15 @@ def build_polish_messages(texts: list[str], issues: list) -> list[dict]:
 
 def build_card_messages(
     character_name: str, summary: str, has_changes: bool = False, source: str = "",
+    has_motives: bool = False,
 ) -> list[dict]:
     """source：不含繁體欄位標題的原始資料，用來判斷字形"""
     changes = f"角色的變化：\n{_CHANGES_RULES}\n\n" if has_changes else ""
+    schema = _CARD_SCHEMA
+    if has_motives:
+        schema = schema.replace(
+            '  "scenario"', '  "motivation": ["因為小時候挨過餓，所以看到食物被浪費就會發火，嘴上只說是小氣"],\n  "scenario"')
+    motives = f"角色的動機：\n{_MOTIVES_RULES}\n\n" if has_motives else ""
     style = _select("card_template", "default", _CARD_STYLES).strip()
     if len(summary) < _SPARSE_SUMMARY:
         style = re.sub(r"至少 \d+ 字，最多", "最多", style)
@@ -515,13 +581,13 @@ def build_card_messages(
         f"<角色資料>\n{summary}\n</角色資料>\n\n"
         f"請為「{character_name}」製作角色卡。\n\n"
         f"規則：\n{_CARD_RULES}\n{language_rule(source or summary)}\n\n"
-        f"{changes}"
+        f"{changes}{motives}"
         f"篇幅：\n{style}\n\n"
         f"開場白 first_mes：\n- 風格：{greeting_styles()[0]}\n{_greeting_length()}{_GREETING_RULES}\n\n"
         f"對話範例 mes_example：\n{_EXAMPLE_RULES}\n\n"
         f"開場白和對話範例的文筆：\n{WRITING_RULES.strip()}\n\n"
         f"{_JSON_RULES}\n\n"
-        f"格式：\n{_CARD_SCHEMA}"
+        f"格式：\n{schema}"
     )
     return _messages(_system(_CARD_SYSTEM), user)
 

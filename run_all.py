@@ -579,6 +579,11 @@ def run_setup():
     cfg["track_changes"] = _ask_bool("追蹤角色隨劇情的變化", False)
     print()
 
+    print(dim("  角色動機：整理角色為什麼這樣做，避免聊天時被簡化成俗套的個性"))
+    print(dim("  代價同樣是每段再多一次請求，角色卡的性格也會比較長"))
+    cfg["track_motives"] = _ask_bool("擷取角色的動機", False)
+    print()
+
     print(dim("  草稿模式：開場白先寫草稿、分析套話、再寫定稿。生成角色卡的輸出費用約多八成"))
     cfg["draft_review"] = _ask_bool("開啟草稿模式", False)
     print(dim("  口癖修補：程式找出套話，只讓模型改寫那幾句。每個角色最多多一次小請求"))
@@ -683,6 +688,7 @@ def run_setup():
         ("世界書模板",       cfg["worldbook_template"]),
         ("主角重點擷取",     "、".join("/".join(g) for g in cfg["focus_characters"]) or "（無）"),
         ("追蹤變化",         "開啟" if cfg["track_changes"] else "關閉"),
+        ("角色動機",         "開啟" if cfg["track_motives"] else "關閉"),
         ("草稿模式",         "開啟" if cfg["draft_review"] else "關閉"),
         ("口癖修補",         "開啟" if cfg["polish_cards"] else "關閉"),
         ("限制資料量",       "開啟" if cfg["limit_character_data"] else "關閉"),
