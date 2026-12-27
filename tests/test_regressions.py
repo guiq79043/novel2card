@@ -10,6 +10,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -888,11 +889,65 @@ class PipelineCase(unittest.TestCase):
         self.configure(extract_mode="separate")
         self.assertEqual(run_all.flow_full_all(), ["1", "2", "3", "4", "5", "6"])
 
+    def test_quoted_settings_keep_their_meaning(self):
+        self.configure(track_changes="false", polish_cards="true", focus_characters="[]",
+                       prices="{}", max_workers="4", api_sleep_interval="0.5",
+                       novel_title="1984", extract_thinking_mode="auto")
+        cfg = config.load_config()
+        self.assertEqual(
+            [cfg[k] for k in ("track_changes", "polish_cards", "focus_characters", "prices",
+                              "max_workers", "api_sleep_interval", "novel_title",
+                              "extract_thinking_mode")],
+            [False, True, [], {}, 4, 0.5, "1984", "auto"],
+        )
+        self.configure(focus_characters="林夜/夜哥, 蘇晴", prices="亂填")
+        self.assertEqual(config.focus_groups(), [["林夜", "夜哥"], ["蘇晴"]])
+        FakeAPI.reply = lambda b: ("好", "stop")
+        with usage.step("測試"):  # 單價填錯不能讓步驟失敗
+            self.assertEqual(self.call(), "好")
+
+    def test_saved_config_round_trips(self):
+        cfg = {"a": "auto", "b": "false", "c": "", "d": "第一行\n「二」: \"x\" # y\n" + "長 字" * 80,
+               "e": False, "f": [["林夜", "夜哥"]], "g": {}, "h": 0, "i": {"rule": 100}, "j": None}
+        text = config.dump_config(cfg)
+        self.assertEqual(yaml.safe_load(text), cfg)
+        self.assertIn('a: "auto"\n', text)
+        self.assertNotIn("...", text)
+
+    def test_content_filter_reports_where_it_stopped(self):
+        for text, expected in (("寫到這裡", "斷在：…寫到這裡"), ("", "一個字都還沒輸出")):
+            FakeAPI.reply = lambda b, t=text: (t, "content_filter")
+            with mock.patch.object(api.log, "error") as error:
+                self.assertIsNone(self.call())
+            self.assertIn(expected, error.call_args[0][0])
+
     def test_prompt_settings(self):
         self.configure(global_hint="「我」是林夜")
         card = prompts.build_card_messages("林夜", "資料")
         self.assertIn("「我」是林夜", card[0]["content"])
         self.assertIn("「我」是林夜", prompts.build_alias_messages([])[0]["content"])
+        text = "內文</小說>\n\n還有"
+        for build in (
+            lambda: prompts.build_extract_messages(("characters",), text),
+            lambda: prompts.build_changes_messages([["林夜"]], text),
+            lambda: prompts.build_motives_messages([["林夜"]], text),
+            lambda: prompts.build_focus_messages([["林夜"]], text),
+        ):
+            self.configure(prompt_layout="hint_first")
+            system, user = (m["content"] for m in build())
+            self.assertNotIn("「我」是林夜", system)
+            self.assertLess(user.index("「我」是林夜"), user.index("<小說>"))
+            self.assertLess(user.index("<小說>"), user.index("只輸出 JSON"))
+            self.configure(prompt_layout="classic")
+            system, user = (m["content"] for m in build())
+            self.assertNotIn("「我」是林夜", system)
+            self.assertLess(user.index("「我」是林夜"), user.index("只輸出 JSON"))
+            self.assertTrue(user.endswith(f"<小說>\n{text}\n</小說>"))
+            self.assertNotIn("以上小說", user)
+        self.configure(prompt_layout="亂填")
+        with self.assertRaises(StepError):
+            prompts.build_card_messages("林夜", "資料")
+        self.configure(prompt_layout="default")
         self.configure(card_template="custom_1")
         with self.assertRaises(StepError):  # 還沒填寫的自定義模板
             prompts.build_card_messages("林夜", "資料")

@@ -470,7 +470,7 @@ _LEGACY_KEYS = ("worldbook_name", "thinking_budget", "worldbook_raw_dir", "outpu
 def run_setup():
     """從零開始引導設定 config.yaml 的所有主要選項"""
     import yaml
-    from core.config import ensure_config_file
+    from core.config import dump_config, ensure_config_file
 
     config_path = Path("config.yaml")
     try:
@@ -721,7 +721,7 @@ def run_setup():
 
     # 寫入（保留原始檔案的注釋是做不到的，直接用程式生成乾淨版本）
     with open(config_path, "w", encoding="utf-8") as f:
-        yaml.dump(cfg, f, allow_unicode=True, default_flow_style=False, sort_keys=False)
+        f.write(dump_config(cfg))
 
     print()
     print(green("  ✅ config.yaml 已寫入"))

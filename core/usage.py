@@ -94,7 +94,8 @@ def load() -> dict:
 
 def _cost(model: str, row: dict) -> float | None:
     """依 config 的 prices 計算費用；沒有填單價時回傳 None。"""
-    price = (get("prices") or {}).get(model)
+    prices = get("prices")
+    price = prices.get(model) if isinstance(prices, dict) else None
     try:
         fresh, cached, output = (float(p) for p in price)
     except (TypeError, ValueError):

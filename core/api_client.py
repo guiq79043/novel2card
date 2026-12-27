@@ -255,7 +255,17 @@ def _stream_once(client: ChatClient, params: dict, timeout: float) -> str:
             "調低 max_chunk_chars，或把 extract_mode 改為 separate"
         )
     if finish_reason == "content_filter":
-        raise _OutputRejected("輸出被 API 的內容審查攔截")
+        received = "".join(content.parts)
+        if received:
+            where = f"已輸出 {len(received)} 字，斷在：…{received[-100:]}"
+        elif reasoning.parts:
+            where = "還在思考階段，尚未開始回答"
+        else:
+            where = "一個字都還沒輸出"
+        raise _OutputRejected(
+            f"輸出被 API 的內容審查攔截\n  → {where}\n"
+            "  → 可以試試把 config.yaml 的 prompt_layout 改為 hint_first 或 classic"
+        )
 
     return "".join(content.parts)
 
