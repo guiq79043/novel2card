@@ -41,6 +41,7 @@ from core.api_client import (
 from core.prompts import build_world_merge_messages, build_worldbook_messages
 from core.progress import ProgressTracker
 import core.logger as log
+import core.usage as usage
 
 
 # ============================================================
@@ -393,6 +394,7 @@ def build_lorebook(entries: list[dict], order: int) -> dict:
 #  主流程
 # ============================================================
 
+@usage.step("世界書生成")
 def main():
     load_config()
 

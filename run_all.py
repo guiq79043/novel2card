@@ -59,6 +59,10 @@ MAIN_MENU = [
      "手動選擇要執行哪些步驟",
      "step_select"),
 
+    ("u", "消耗統計",
+     "查看目前這本小說用了多少 token",
+     "usage"),
+
     ("s", "從零開始設定",
      "逐步引導填寫 config.yaml 的所有主要設定",
      "setup"),
@@ -559,6 +563,11 @@ def run_setup():
     cfg["focus_characters"] = parse_focus(_ask_input("主角名稱（留空 = 不使用）", ""))
     print()
 
+    print(dim("  追蹤變化：心路歷程、關係、受傷與恢復、被催眠等，讓角色卡分清楚過去和現在"))
+    print(dim("  代價是每段再多一次請求；有填主角名稱時只追蹤主角。適合變化大的長篇"))
+    cfg["track_changes"] = _ask_bool("追蹤角色隨劇情的變化", False)
+    print()
+
     cfg["alias_merge"] = _ask_bool("啟用別名自動合併（讓模型判斷哪些名字是同一個角色）", True)
     if cfg["alias_merge"]:
         cfg["alias_merge_model"] = _ask_choice(
@@ -646,6 +655,7 @@ def run_setup():
         ("開場白風格",       "、".join(_GREETING_STYLE_DESC[k] for k in cfg["greeting_styles"])),
         ("世界書模板",       cfg["worldbook_template"]),
         ("主角重點擷取",     "、".join("/".join(g) for g in cfg["focus_characters"]) or "（無）"),
+        ("追蹤變化",         "開啟" if cfg["track_changes"] else "關閉"),
         ("別名合併",         "開啟" if cfg["alias_merge"] else "關閉"),
         ("次要角色門檻",      str(cfg["minor_role_threshold"])),
         ("世界書類型",       "全部" if not cfg["worldbook_type_whitelist"] else "、".join(cfg["worldbook_type_whitelist"])),
@@ -833,6 +843,30 @@ def run_init():
 
 
 # ============================================================
+#  消耗統計
+# ============================================================
+
+def show_usage():
+    """顯示目前這本小說累計的請求數、token 與費用"""
+    import core.config as _cfg_mod
+    import core.usage as usage
+
+    _cfg_mod._config_cache = None  # 讀到剛修改的 prices
+    print()
+    print(bold("  消耗統計（目前這本小說的累計，單位為 token）"))
+    print(dim("  " + "─" * 44))
+    try:
+        lines = usage.format_usage(usage.load())
+    except FileNotFoundError as e:
+        lines = [f"  {e}"]
+    for line in lines or ["  還沒有任何紀錄"]:
+        print(line)
+    print()
+    print(dim("  在 config.yaml 的 prices 填入單價即可估算費用，實際金額以 API 帳單為準"))
+    pause()
+
+
+# ============================================================
 #  主選單邏輯
 # ============================================================
 
@@ -873,6 +907,9 @@ def handle_main_menu(choice: str):
             if ans == "y":
                 run_steps(chosen)
         pause()
+
+    elif choice == "u":
+        show_usage()
 
     elif choice == "s":
         run_setup()

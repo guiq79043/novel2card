@@ -10,6 +10,7 @@ from typing import Any, Callable
 from openai import OpenAI, APIStatusError
 
 import core.logger as log
+import core.usage as usage
 from core.config import get, max_tokens_for
 from core.prompts import build_repair_messages
 
@@ -154,41 +155,6 @@ _FATAL_STATUS = {400, 401, 403, 404, 422}
 _OPTIONAL_PARAMS = ("temperature", "stream_options")
 _unsupported: set[tuple[str, str]] = set()
 
-# 累計 token 用量，由 log_usage() 輸出並歸零
-_usage = {"input": 0, "cached": 0, "output": 0}
-
-
-def _record_usage(usage):
-    """累計用量。快取命中數的欄位各家不同：DeepSeek 有專屬欄位，其餘多沿用 OpenAI 格式。"""
-    cached = getattr(usage, "prompt_cache_hit_tokens", None)
-    if cached is None:
-        details = getattr(usage, "prompt_tokens_details", None)
-        cached = getattr(details, "cached_tokens", None)
-    counts = {
-        "input":  usage.prompt_tokens or 0,
-        "cached": cached or 0,
-        "output": usage.completion_tokens or 0,
-    }
-    for key, value in counts.items():
-        _usage[key] += value
-    log.debug(f"用量：{_format_usage(counts)}")
-
-
-def _format_usage(counts: dict) -> str:
-    rate = counts["cached"] / counts["input"] if counts["input"] else 0
-    return (
-        f"輸入 {counts['input']:,} tokens"
-        f"（快取命中 {counts['cached']:,}，{rate:.0%}）｜輸出 {counts['output']:,} tokens"
-    )
-
-
-def log_usage():
-    """輸出累計用量並歸零。API 沒有回報用量時不輸出。"""
-    if _usage["input"]:
-        log.info(f"本次用量：{_format_usage(_usage)}")
-    for key in _usage:
-        _usage[key] = 0
-
 
 class _OutputRejected(Exception):
     """輸出已收到但不可用，且原樣重試沒有意義。"""
@@ -229,26 +195,27 @@ def _stream_once(client: OpenAI, params: dict) -> str:
     """
     content, reasoning = _LoopGuard(), _LoopGuard()
     finish_reason = None
-    usage = None
+    reported = None
 
     with client.chat.completions.create(stream=True, **params) as stream:
-        for chunk in stream:
-            usage = getattr(chunk, "usage", None) or usage
-            if not chunk.choices:
-                continue
-            choice = chunk.choices[0]
-            if choice.delta is not None:
-                # DeepSeek 等模型把思考過程放在獨立欄位，不屬於回答
-                thought = getattr(choice.delta, "reasoning_content", None)
-                if thought:
-                    reasoning.add(thought)
-                if choice.delta.content:
-                    content.add(choice.delta.content)
-            if choice.finish_reason:
-                finish_reason = choice.finish_reason
-
-    if usage is not None:
-        _record_usage(usage)
+        try:
+            for chunk in stream:
+                reported = getattr(chunk, "usage", None) or reported
+                if not chunk.choices:
+                    continue
+                choice = chunk.choices[0]
+                if choice.delta is not None:
+                    # DeepSeek 等模型把思考過程放在獨立欄位，不屬於回答
+                    thought = getattr(choice.delta, "reasoning_content", None)
+                    if thought:
+                        reasoning.add(thought)
+                    if choice.delta.content:
+                        content.add(choice.delta.content)
+                if choice.finish_reason:
+                    finish_reason = choice.finish_reason
+        finally:
+            # 中途中斷的請求同樣會被計費，也要記錄
+            usage.record(params["model"], reported)
 
     if finish_reason == "length":
         limit = params.get("max_tokens")

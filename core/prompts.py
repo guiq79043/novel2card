@@ -116,6 +116,7 @@ _CHARACTER_RULES = """\
 - name 寫本名。沒有本名才寫稱謂
 - 主角自稱「我」時，name 寫主角的姓名；不知道姓名就寫「敘事者」
 - 身體互換或變身時，靈魂是誰就算誰，並在 appearance 寫明現在的身體
+- 被催眠、附身、失憶或偽裝時的表現不是本性，不要寫進 personality。寫進 moments 和 quotes 時要註明，例如「（被催眠時）」
 - aliases 不要寫「他」「哥哥」「師父」這種誰都能用的稱呼
 - moments 寫最能看出個性的片段，要有具體的動作或反應，不要只寫心情"""
 
@@ -175,6 +176,17 @@ _WORLD_SCHEMA = """\
   ]"""
 
 
+_CHANGES_SCHEMA = """\
+{
+  "characters": [
+    {
+      "name": "本名",
+      "changes": ["原因 → 從什麼樣變成什麼樣"]
+    }
+  ]
+}"""
+
+
 def _strings(value) -> set[str]:
     if isinstance(value, dict):
         return set().union(*(_strings(v) for v in value.values()))
@@ -186,7 +198,7 @@ def _strings(value) -> set[str]:
 # 範例裡的說明文字。較弱的模型可能原樣抄回來，擷取後要濾掉
 EXTRACT_PLACEHOLDERS = _strings(
     json.loads("{" + _CHARACTER_SCHEMA + "," + _WORLD_SCHEMA + "}")
-)
+) | _strings(json.loads(_CHANGES_SCHEMA))
 
 
 def build_extract_messages(targets: tuple[str, ...], text: str) -> list[dict]:
@@ -223,6 +235,39 @@ def build_extract_messages(targets: tuple[str, ...], text: str) -> list[dict]:
     return _messages(_system(_EXTRACT_SYSTEM), user)
 
 
+def _group_listing(groups: list[list[str]]) -> str:
+    return "\n".join(
+        f"- {names[0]}" + (f"（也叫：{'、'.join(names[1:])}）" if names[1:] else "")
+        for names in groups
+    )
+
+
+def build_changes_messages(groups: list[list[str]], text: str) -> list[dict]:
+    """
+    只擷取角色的變化。groups 為空時由模型自行挑選主要角色。
+    system 與小說部分同樣必須和其他擷取請求完全相同，才能命中前綴快取。
+    """
+    if groups:
+        task = f"請找出以上小說中，這些角色發生了什麼變化，其他人都不要寫：\n{_group_listing(groups)}"
+        name_rule = "name 照上面列出的寫"
+    else:
+        task = "請找出以上小說中，主要角色發生了什麼變化。"
+        name_rule = "name 寫本名。主角自稱「我」時，寫主角的姓名；不知道姓名就寫「敘事者」"
+    user = (
+        f"<小說>\n{text}\n</小說>\n\n"
+        f"{task}\n\n"
+        "變化（changes）：\n"
+        f"- {name_rule}\n"
+        "- 心態、關係、身體、身份、能力、記憶的變化都要寫，被催眠、附身或偽裝也要寫\n"
+        "- 恢復或解除時也要寫，並寫清楚恢復了什麼\n"
+        "- 依發生的先後排列，一個變化寫一句\n"
+        "- 一時的情緒不用寫。沒有變化的角色不用寫\n\n"
+        f"{_JSON_RULES}沒有內容時填 []。\n\n"
+        f"格式：\n{_CHANGES_SCHEMA}"
+    )
+    return _messages(_system(_EXTRACT_SYSTEM), user)
+
+
 def build_focus_messages(groups: list[list[str]], text: str) -> list[dict]:
     """
     針對指定角色再仔細擷取一次。groups 為 [[主名, 其他名稱...], ...]。
@@ -230,16 +275,14 @@ def build_focus_messages(groups: list[list[str]], text: str) -> list[dict]:
     system 與小說部分必須和 build_extract_messages 完全相同，
     這樣緊接在第一次擷取之後送出時，小說部分可以命中 API 的前綴快取。
     """
-    listing = "\n".join(
-        f"- {names[0]}" + (f"（也叫：{'、'.join(names[1:])}）" if names[1:] else "")
-        for names in groups
-    )
+    listing = _group_listing(groups)
     user = (
         f"<小說>\n{text}\n</小說>\n\n"
         f"請仔細整理以上小說中的這些角色，其他人都不要寫：\n{listing}\n\n"
         "角色（characters）：\n"
         "- 每人只寫一筆，name 照上面列出的寫，沒有出場的不用寫\n"
         "- 身體互換或變身時，靈魂是誰就算誰，並在 appearance 寫明現在的身體\n"
+        "- 被催眠、附身、失憶或偽裝時的表現不是本性，不要寫進 personality。寫進 moments 和 quotes 時要註明，例如「（被催眠時）」\n"
         "- 越詳細越好，小習慣、小動作、情緒變化都要寫\n"
         "- moments 寫 4～8 個最能看出個性的片段，要有具體的動作或反應，不要只寫心情\n"
         "- quotes 寫 4～8 句，選語氣和情緒不同的台詞\n\n"
@@ -321,6 +364,13 @@ _CARD_RULES = """\
 - 不要提到「小說」「原文」「資料」
 - 使用和資料相同的語言與字形"""
 
+# 有「狀態變化」資料時才附上
+_CHANGES_RULES = """\
+- 外貌、性格、能力寫「狀態變化」最後的樣子
+- 重要的轉變寫進 description，說明原因和留下的影響
+- 已經解除的催眠、附身、失憶、偽裝只當成經歷，不要當成性格
+- 還沒解除的，原本的樣子和現在的表現都要寫"""
+
 _CARD_STYLES = {
     "default": """\
 - description 約 400～700 字
@@ -385,12 +435,16 @@ def greeting_styles() -> list[str]:
     return [GREETING_STYLES.get(s, s) for s in styles] or [GREETING_STYLES["scene"]]
 
 
-def build_card_messages(character_name: str, summary: str) -> list[dict]:
+def build_card_messages(
+    character_name: str, summary: str, has_changes: bool = False,
+) -> list[dict]:
+    changes = f"角色的變化：\n{_CHANGES_RULES}\n\n" if has_changes else ""
     style = _select("card_template", "default", _CARD_STYLES).strip()
     user = (
         f"<角色資料>\n{summary}\n</角色資料>\n\n"
         f"請為「{character_name}」製作角色卡。\n\n"
         f"規則：\n{_CARD_RULES}\n\n"
+        f"{changes}"
         f"篇幅：\n{style}\n\n"
         f"開場白 first_mes：\n- 風格：{greeting_styles()[0]}\n{_GREETING_RULES}\n\n"
         f"對話範例 mes_example：\n{_EXAMPLE_RULES}\n\n"

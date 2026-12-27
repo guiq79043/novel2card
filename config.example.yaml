@@ -122,6 +122,18 @@ extract_mode: "combined"
 # - 可以事後再加：已完成的一般擷取不會重跑，只會補上主角的部分
 focus_characters: []
 
+# 追蹤角色隨劇情的變化：心路歷程、關係、受傷與恢復、被催眠等（false = 不使用）
+#   每段會再多一次請求，整理成一條時間線，讓角色卡分清楚「曾經」和「現在」
+#   有填 focus_characters 時只追蹤那些角色，否則追蹤所有主要角色
+#   同樣能利用前綴快取，也可以事後再開啟，已完成的擷取不會重跑
+track_changes: false
+
+# 角色卡的時間點：只使用第幾段以前（含）的資料，0 = 全部（故事最後的狀態）
+#   例如 5 → 用 chunk_001～005 製作，檔名加上「_第5段」，可以和其他時間點的卡片並存
+#   每段包含哪些章節請看 data/chunks/mapping.json
+#   只需要重跑步驟 04
+card_until_chunk: 0
+
 
 # ===== 模板選擇 =====
 
@@ -229,6 +241,16 @@ card_creator: "novel2card"
 retry_limit: 2
 
 
+# ===== 消耗統計 =====
+
+# 每個模型的單價（每百萬 token），填了才會估算費用。幣別依你填的數字而定
+# 順序：[輸入（快取未命中）, 輸入（快取命中）, 輸出]，請查閱 API 的官方價目表
+# 範例（數字僅示範格式，不是真實價格）：
+#   prices:
+#     deepseek-v4-flash: [1.0, 0.1, 2.0]
+prices: {}
+
+
 # ===== API 呼叫間隔 =====
 
 # 每次 API 呼叫完成後等待的秒數
@@ -256,6 +278,15 @@ focus_response_dir:  "data/responses/focus"
 focus_raw_dir:       "data/raw_responses/focus"
 focus_bad_dir:       "data/bad_chunks/focus"
 focus_progress_file: "data/progress_focus.json"
+
+# 狀態變化擷取的輸出路徑
+changes_response_dir:  "data/responses/changes"
+changes_raw_dir:       "data/raw_responses/changes"
+changes_bad_dir:       "data/bad_chunks/changes"
+changes_progress_file: "data/progress_changes.json"
+
+# 消耗統計
+usage_file:          "data/usage.json"
 
 # 世界書擷取（02b）的輸出路徑
 wb_response_dir:     "data/responses/worldbook"

@@ -25,6 +25,7 @@ from core.prompts import (
     CHARACTER_FIELDS, build_card_messages, build_greeting_messages, greeting_styles,
 )
 import core.logger as log
+import core.usage as usage
 
 
 # ============================================================
@@ -138,6 +139,10 @@ def build_draft_card(character_name: str, entries: list, novel_title: str) -> di
         if len(lines) > 1:
             raw_parts.append("\n".join(lines))
 
+    timeline = change_lines(entries)
+    if timeline:
+        raw_parts.append("【狀態變化】\n" + "\n".join(timeline))
+
     raw_description = "\n\n".join(raw_parts) if raw_parts else "（無原始資料）"
 
     return {
@@ -179,10 +184,35 @@ def build_character_summary(entries: list, character_name: str) -> str:
         if len(lines) > 1:
             parts.append("\n".join(lines))
 
+    timeline = change_lines(entries)
+    if timeline:
+        parts.append("=== 狀態變化（由先到後，最後的是現在） ===\n" + "\n".join(timeline))
+
     if not parts:
         return f"角色名稱：{character_name}\n（無詳細資料）"
 
     return f"角色名稱：{character_name}\n\n" + "\n\n".join(parts)
+
+
+def change_lines(entries: list) -> list[str]:
+    """將各段落的狀態變化依故事順序排成一條時間線。"""
+    return [
+        f"- 段落 {i}：{change}"
+        for i, entry in enumerate(entries, 1) if isinstance(entry, dict)
+        for change in entry.get("changes") or []
+    ]
+
+
+def entries_until(entries: list, last_chunk: int) -> list:
+    """只保留第 last_chunk 段（含）以前的資料，0 = 全部。手動加入、沒有來源的條目一律保留。"""
+    if last_chunk <= 0:
+        return entries
+
+    def chunk_number(entry) -> int:
+        match = re.search(r"\d+", str(entry.get("來源", ""))) if isinstance(entry, dict) else None
+        return int(match.group()) if match else 0
+
+    return [e for e in entries if chunk_number(e) <= last_chunk]
 
 
 # ============================================================
@@ -235,7 +265,7 @@ def process_single_character(
     raw_content = call_api(
         client=client,
         model=pro_model,
-        messages=build_card_messages(character_name, summary),
+        messages=build_card_messages(character_name, summary, bool(change_lines(entries))),
         temperature=0.5,
         max_tokens=max_tokens_for("analyze"),
         thinking_mode=thinking_mode,
@@ -257,9 +287,10 @@ def process_single_character(
         return None
 
     card = build_chara_card_v3(parsed, novel_title, creator)
-    card["data"]["alternate_greetings"] = generate_alternate_greetings(
-        card["data"], client, pro_model, thinking_mode
-    )
+    with usage.step("替代開場白"):
+        card["data"]["alternate_greetings"] = generate_alternate_greetings(
+            card["data"], client, pro_model, thinking_mode
+        )
     return card
 
 
@@ -288,6 +319,7 @@ def generate_alternate_greetings(
 #  主流程
 # ============================================================
 
+@usage.step("角色卡生成")
 def main():
     load_config()
 
@@ -302,6 +334,7 @@ def main():
     novel_title     = get("novel_title",   "未命名小說")
     creator         = get("card_creator",  "novel2card")
     force_overwrite = get("force_overwrite", False)
+    last_chunk      = int(get("card_until_chunk", 0) or 0)
     thinking_mode   = get("analyze_thinking_mode", "auto")
     if thinking_mode in ("false", False):
         thinking_mode = False
@@ -321,6 +354,8 @@ def main():
         raise StepError(f"在 {role_dir} 中找不到角色 JSON 檔案，請先執行步驟 03")
 
     log.section(f"角色卡生成開始｜共 {len(role_files)} 個角色")
+    if last_chunk > 0:
+        log.info(f"只使用第 {last_chunk} 段以前的資料，檔名會加上「_第{last_chunk}段」")
 
     success_count = 0
     skip_count    = 0
@@ -330,6 +365,8 @@ def main():
     for role_file in log.progress(role_files, desc="生成角色卡", unit="個"):
         character_name = role_file.stem
         safe_name      = safe_filename(character_name)
+        if last_chunk > 0:  # 不同時間點的卡片可以並存
+            safe_name += f"_第{last_chunk}段"
         card_path      = card_dir  / f"{safe_name}.json"
         draft_path     = draft_dir / f"{safe_name}.json"
 
@@ -352,6 +389,12 @@ def main():
             error_count += 1
             continue
 
+        entries = entries_until(entries, last_chunk)
+        if not entries:
+            log.info(f"{character_name}：第 {last_chunk} 段以前尚未出場，跳過")
+            skip_count += 1
+            continue
+
         log.info(f"處理：{character_name}（{len(entries)} 筆來源資料）")
 
         # 生成角色卡
@@ -366,6 +409,8 @@ def main():
         )
 
         if card is not None:
+            if last_chunk > 0:
+                card["data"]["character_version"] = f"第{last_chunk}段"
             write_json(card_path, card)
             draft_path.unlink(missing_ok=True)  # 先前失敗留下的草稿已不需要
             log.success(f"✓ {card['data']['name']} → {card_path.name}")
@@ -382,7 +427,7 @@ def main():
     log.section("角色卡生成完成")
     log.success(f"成功：{success_count} 張")
     if skip_count:
-        log.info(f"跳過：{skip_count} 個（已存在）")
+        log.info(f"跳過：{skip_count} 個（已存在或尚未出場）")
     if draft_count:
         log.warning(
             f"草稿：{draft_count} 張\n"

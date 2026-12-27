@@ -6,8 +6,10 @@
 #   只剩其中一項       → 只問那一項
 # 角色與世界書各有獨立的輸出與進度，因此合併與分開擷取可以隨時切換、互相接續。
 #
-# 設定 focus_characters 時，每個 chunk 會緊接著再請求一次，只仔細整理主角。
-# 必須緊接著送出：兩次請求的小說部分完全相同，API 的前綴快取才來得及命中。
+# 選用的額外擷取，各自多一次請求、各有獨立進度，可以事後再開啟：
+#   focus_characters → 只仔細整理主角
+#   track_changes    → 只整理角色的變化（心態、關係、身體、催眠等）
+# 必須緊接在同一個 chunk 之後送出：小說部分完全相同，API 的前綴快取才來得及命中。
 
 import json
 import time
@@ -16,9 +18,10 @@ from pathlib import Path
 from typing import Callable
 
 import core.logger as log
+import core.usage as usage
 from core.api_client import (
     make_extract_client, make_analyze_client,
-    call_api, parse_json_response, log_usage,
+    call_api, parse_json_response,
 )
 from core.config import (
     focus_groups, get, load_config, max_tokens_for, require_settings,
@@ -31,7 +34,7 @@ from core.file_utils import (
 from core.progress import ProgressTracker
 from core.prompts import (
     CHARACTER_FIELDS, CHARACTER_LIST_FIELDS, EXTRACT_PLACEHOLDERS,
-    build_extract_messages, build_focus_messages,
+    build_changes_messages, build_extract_messages, build_focus_messages,
 )
 
 
@@ -72,6 +75,17 @@ def _clean_characters(items: list) -> list[dict]:
             else:
                 cleaned[field] = _text(value)
         valid.append(cleaned)
+    return valid
+
+
+def _clean_changes(items: list) -> list[dict]:
+    valid = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        name, changes = _text(item.get("name")), _string_list(item.get("changes"))
+        if name and changes:
+            valid.append({"name": name, "changes": changes})
     return valid
 
 
@@ -132,7 +146,8 @@ _TARGETS = {
     "characters":    _Target("角色",   "char", "characters", _clean_characters),
     "world_entries": _Target("世界書", "wb",   "worldbook",  _clean_world_entries),
 }
-_FOCUS = _Target("主角", "focus", "focus", _clean_characters)
+_FOCUS   = _Target("主角", "focus", "focus", _clean_characters)
+_CHANGES = _Target("變化", "changes", "changes", _clean_changes)
 
 
 # ============================================================
@@ -198,7 +213,7 @@ def _save_result(target: _Target, tracker: ProgressTracker, chunk_name: str,
 
 
 # ============================================================
-#  主角重點擷取
+#  額外擷取：主角重點、角色變化
 # ============================================================
 
 def _present_groups(groups: list[list[str]], text: str, chunk_name: str) -> list[list[str]]:
@@ -211,28 +226,31 @@ def _present_groups(groups: list[list[str]], text: str, chunk_name: str) -> list
     return [g for g in groups if any(n in text or n in found for n in g)]
 
 
-def _extract_focus(groups: list[list[str]], text: str, clients, chunk_name: str) -> list | None:
-    """仔細擷取指定角色，name 統一成主名。失敗時回傳 None。"""
-    data = _request(
-        build_focus_messages(groups, text), ("characters",),
-        [_FOCUS.raw_dir], clients, chunk_name,
-    )
+def _extract_extra(target: _Target, messages: list[dict], groups: list[list[str]],
+                   clients, chunk_name: str) -> list | None:
+    """
+    送出一次額外擷取。有指定角色時，name 統一成主名，並捨棄多寫的其他角色。
+    失敗時回傳 None。
+    """
+    data = _request(messages, ("characters",), [target.raw_dir], clients, chunk_name)
     if "characters" not in data:
         return None
 
+    items = target.clean(data["characters"])
+    if not groups:
+        return items
     main_name = {name: g[0] for g in groups for name in g}
-    items = []
-    for char in _clean_characters(data["characters"]):
-        if char["name"] in main_name:  # 模型多寫的其他角色不收
-            char["name"] = main_name[char["name"]]
-            items.append(char)
-    return items
+    return [
+        {**item, "name": main_name[item["name"]]}
+        for item in items if item["name"] in main_name
+    ]
 
 
 # ============================================================
 #  主流程
 # ============================================================
 
+@usage.step("資料擷取")
 def run_extraction(*keys: str):
     """對所有 chunk 擷取指定目標（characters、world_entries 或兩者）。"""
     load_config()
@@ -251,11 +269,18 @@ def run_extraction(*keys: str):
     groups = focus_groups() if "characters" in keys else []
     targets = {key: _TARGETS[key] for key in keys}
     prints  = {key: fingerprints for key in keys}
+    # 額外擷取：{鍵: (目標, 統計名稱, 建立訊息的函式)}
+    extras = {}
     if groups:
-        # 主角名單改變時，主角部分需要重新擷取
-        signature = json.dumps(groups, ensure_ascii=False)
-        targets["focus"] = _FOCUS
-        prints["focus"]  = {
+        extras["focus"] = (_FOCUS, "主角重點擷取", build_focus_messages)
+    if get("track_changes", False) and "characters" in keys:
+        extras["changes"] = (_CHANGES, "狀態變化擷取", build_changes_messages)
+
+    # 主角名單改變時，額外擷取需要重做
+    signature = json.dumps(groups, ensure_ascii=False)
+    for key, (target, _, _) in extras.items():
+        targets[key] = target
+        prints[key]  = {
             name: text_fingerprint(text + signature) for name, text in chunks.items()
         }
 
@@ -306,16 +331,21 @@ def run_extraction(*keys: str):
                 save(key, key, targets[key].clean(data[key]) if key in data else None)
             time.sleep(sleep_interval)
 
-        if chunk_name in pending.get("focus", ()):
+        for key, (target, step_name, build_messages) in extras.items():
+            if chunk_name not in pending[key]:
+                continue
             present = _present_groups(groups, text, chunk_name)
-            if present:
-                save("focus", "characters", _extract_focus(present, text, clients, chunk_name))
-                time.sleep(sleep_interval)
-            else:
-                save("focus", "characters", [])  # 主角沒有出場，不需要請求
+            if groups and not present:
+                save(key, "characters", [])  # 主角沒有出場，不需要請求
+                continue
+            with usage.step(step_name):
+                items = _extract_extra(
+                    target, build_messages(present, text), present, clients, chunk_name
+                )
+            save(key, "characters", items)
+            time.sleep(sleep_interval)
 
     log.section(f"{labels}資料擷取完成")
-    log_usage()
     if failed:
         raise StepError(
             f"{len(failed)} 個 chunk 擷取失敗，結果不完整\n"

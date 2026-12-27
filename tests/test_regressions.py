@@ -20,6 +20,7 @@ import yaml
 import core.api_client as api
 import core.config as config
 import core.prompts as prompts
+import core.usage as usage
 from core.errors import StepError
 from core.file_utils import decode_novel, read_json
 
@@ -155,14 +156,31 @@ class PipelineCase(unittest.TestCase):
         FakeAPI.reply = lambda b: (400, "unknown field stream_options") if "stream_options" in b else ("好", "stop")
         self.assertEqual(self.call(), "好")
 
-    def test_cache_hits_are_recorded(self):
+    def test_usage_is_accumulated_per_step(self):
+        self.configure(prices={"cheap": [2, 1, 10]})
         FakeAPI.reply = lambda b: ("好", "stop")
-        api.log_usage()
+        with usage.step("甲"):
+            self.call()
+            with usage.step("乙"):
+                self.call()
+            self.call()
+        saved = usage.load()
+        self.assertEqual(saved["甲"]["cheap"],
+                         {"requests": 2, "unreported": 0, "input": 200, "cached": 180, "output": 20})
+        self.assertEqual(saved["乙"]["cheap"]["requests"], 1)
+        text = "\n".join(usage.format_usage(saved))
+        self.assertIn("費用約 0.0004", text)  # (20*2 + 180*1 + 20*10) / 1M
+        self.assertIn("合計：3 次請求", text)
+
+        # 被拒絕的請求不計；中途中斷的請求計入，但標示未回報
+        FakeAPI.reply = lambda b: (401, "bad key")
         self.call()
-        self.call()
-        self.assertEqual(api._usage, {"input": 200, "cached": 180, "output": 20})
-        api.log_usage()
-        self.assertEqual(api._usage["input"], 0)
+        FakeAPI.reply = lambda b: ("重複" * 5000, "stop")
+        self.configure(retry_limit=1)
+        with usage.step("丙"):
+            self.call()
+        self.assertEqual(usage.load()["丙"]["cheap"]["unreported"], 1)
+        self.assertNotIn("其他", usage.load())
 
     def test_json_rescue_keeps_whole_object(self):
         card = {"description": "x", "tags": ["a", "b"]}
@@ -506,6 +524,63 @@ class PipelineCase(unittest.TestCase):
         self.assertEqual(len(focused), 1)
         self.assertEqual(focused[0]["aliases"], ["小夜", "阿夜", "夜哥"])
         self.assertNotIn("夜哥", [e["原始名字"] for e in entries])  # 已被重點擷取取代
+
+    # ---------- 狀態變化 ----------
+
+    def test_changes_become_timeline(self):
+        self.configure(max_chunk_chars=30)
+        self.write_and_split(f"第1章\n甲{'字' * 20}\n第2章\n乙{'字' * 20}\n")
+
+        def reply(b):
+            text = user_text(b)
+            if "發生了什麼變化" in text:
+                name, change = ("夜哥", "被催眠 → 變得聽話") if "甲" in text else ("林夜", "催眠解除 → 害怕失控")
+                return ok({"characters": [{"name": name, "changes": [change]},
+                                          {"name": "本名", "changes": ["x"]},
+                                          {"name": "陌生人", "changes": ["y"]}]})
+            if "<角色清單>" in text:
+                return ok([{"canonical": "林夜", "aliases": []}])
+            if "製作角色卡" in text:
+                return ok({"name": "林夜", "description": "d"})
+            return ok({"characters": [{"name": "林夜", "aliases": ["夜哥"]}]})
+        FakeAPI.reply = reply
+
+        characters.main()
+        self.assertEqual(len(FakeAPI.requests), 2)
+        self.configure(track_changes=True)  # 事後開啟只補變化
+        characters.main()
+        self.assertEqual(len(FakeAPI.requests), 4)
+        self.assertEqual(*[user_text(FakeAPI.requests[i]).split("</小說>")[0] for i in (0, 2)])
+        self.assertEqual(usage.load()["狀態變化擷取"]["cheap"]["requests"], 2)
+
+        merge.main()
+        cards.main()
+        text = user_text(FakeAPI.requests[-1])
+        self.assertIn("- 段落 1：被催眠 → 變得聽話\n- 段落 2：催眠解除 → 害怕失控", text)
+        self.assertIn("只當成經歷", text)
+        self.assertNotIn("陌生人", text)
+
+        # 指定時間點：另存一張，只看得到當時的資料
+        self.configure(card_until_chunk=1)
+        cards.main()
+        self.assertNotIn("催眠解除 →", user_text(FakeAPI.requests[-1]))
+        self.assertTrue(Path("data/cards/林夜.json").exists())
+        self.assertEqual(read_json("data/cards/林夜_第1段.json")["data"]["character_version"], "第1段")
+
+        # 關閉後不再使用
+        self.configure(track_changes=False)
+        merge.main()
+        self.assertNotIn("changes", read_json("data/roles_json/林夜.json")[0])
+
+    def test_changes_only_for_focus_characters(self):
+        self.configure(focus_characters=[["林夜", "夜哥"]], track_changes=True)
+        self.write_and_split("夜哥來了")
+        FakeAPI.reply = lambda b: ok({"characters": [
+            {"name": n, "changes": ["a → b"]} for n in ("夜哥", "路人")]})
+        characters.main()
+        self.assertEqual(len(FakeAPI.requests), 3)
+        self.assertEqual(read_json("data/responses/changes/chunk_001.json")["characters"],
+                         [{"name": "林夜", "changes": ["a → b"]}])
 
     def test_flow_follows_extract_mode(self):
         import run_all
