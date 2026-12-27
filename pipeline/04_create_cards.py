@@ -23,8 +23,10 @@ from core.api_client import (
     parse_json_response,
 )
 from core.prompts import (
-    CHARACTER_FIELDS, CHARACTER_LIST_FIELDS, build_card_messages, build_greeting_messages, greeting_styles,
+    CHARACTER_FIELDS, CHARACTER_LIST_FIELDS, build_card_messages,
+    build_greeting_messages, build_polish_messages, greeting_styles,
 )
+from core.polish import apply_rewrites, find_issues, parse_rewrites, strip_drafts
 import core.logger as log
 import core.parallel as parallel
 import core.usage as usage
@@ -369,34 +371,80 @@ def process_single_character(
         return None
 
     card = build_chara_card_v3(parsed, novel_title, creator)
-    with usage.step("替代開場白"):
-        card["data"]["alternate_greetings"] = generate_alternate_greetings(
-            card["data"], client, pro_model, thinking_mode
+    data = card["data"]
+    styles = greeting_styles()
+    with usage.step("開場白"):
+        if get("draft_review", False):  # 主要開場白也用草稿模式重寫，失敗則保留原本的
+            first = generate_greetings(data, styles[:1], [], client, pro_model, thinking_mode)
+            data["first_mes"] = first[0] if first else data["first_mes"]
+        data["alternate_greetings"] = generate_greetings(
+            data, styles[1:], [data["first_mes"]], client, pro_model, thinking_mode
         )
+    if get("polish_cards", False):
+        with usage.step("口癖修補"):
+            polish_card(data, client, pro_model, thinking_mode)
     return card
 
 
-def generate_alternate_greetings(
-    card_data: dict, client, pro_model: str, thinking_mode,
-) -> list[str]:
-    """依 greeting_styles 第二項起的風格各寫一則。失敗的略過，不影響角色卡本身。"""
-    greetings = []
-    for style in greeting_styles()[1:]:
+def generate_prose(
+    messages: list[dict], client, pro_model: str, thinking_mode, source: str,
+) -> str | None:
+    """生成一篇純文字。草稿模式下只回傳定稿；格式錯亂時重試一次。"""
+    for _ in range(2):
         text = call_api(
             client=client,
             model=pro_model,
-            messages=build_greeting_messages(
-                card_data, style, [card_data["first_mes"], *greetings]
-            ),
+            messages=messages,
             temperature=0.8,
             max_tokens=max_tokens_for("analyze"),
             thinking_mode=thinking_mode,
-            source=card_data["description"] + card_data["first_mes"],
+            source=source,
+        )
+        if not text or not get("draft_review", False):
+            return text
+        final = strip_drafts(text)
+        if final:
+            return final
+        log.warning("草稿模式的輸出格式錯亂，無法取出定稿")
+    return None
+
+
+def polish_card(data: dict, client, pro_model: str, thinking_mode):
+    """由程式找出口癖句子，只讓模型改寫那幾句。沒有問題就不送請求。"""
+    texts  = [data["first_mes"], *data["alternate_greetings"], data["mes_example"]]
+    issues = find_issues(texts)
+    if not issues:
+        return
+    raw = call_api(
+        client=client,
+        model=pro_model,
+        messages=build_polish_messages(texts, issues),
+        temperature=0.5,
+        max_tokens=max_tokens_for("analyze"),
+        thinking_mode=thinking_mode,
+        source="".join(texts),
+    )
+    texts, changed = apply_rewrites(texts, issues, parse_rewrites(raw or "", len(issues)))
+    data["first_mes"], *data["alternate_greetings"], data["mes_example"] = texts
+    log.info(f"{data['name']}：找到 {len(issues)} 句口癖，改寫 {changed} 句")
+
+
+def generate_greetings(
+    card_data: dict, styles: list[str], existing: list[str],
+    client, pro_model: str, thinking_mode,
+) -> list[str]:
+    """依 styles 各寫一則開場白，後面的會避開前面的寫法。失敗的略過，不影響角色卡本身。"""
+    greetings = []
+    for style in styles:
+        text = generate_prose(
+            build_greeting_messages(card_data, style, [*existing, *greetings]),
+            client, pro_model, thinking_mode,
+            card_data["description"] + card_data["personality"],
         )
         if text:
             greetings.append(text)
         else:
-            log.warning(f"{card_data['name']}：替代開場白生成失敗，已略過（{style}）")
+            log.warning(f"{card_data['name']}：開場白生成失敗，已略過（{style}）")
     return greetings
 
 

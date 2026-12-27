@@ -23,6 +23,7 @@ import core.config as config
 import core.http_client as http_client
 import core.parallel as parallel
 import core.prompts as prompts
+import core.polish as polish
 import core.usage as usage
 from core.errors import StepError
 from core.file_utils import decode_novel, read_json
@@ -402,6 +403,45 @@ class PipelineCase(unittest.TestCase):
         self.assertIn("以角色的台詞為主", user_text(FakeAPI.requests[0]))
         self.assertEqual(data["first_mes"], "主要")
         self.assertEqual(data["alternate_greetings"], ["雨夜的「開場」"])
+
+    def test_strip_drafts(self):
+        strip = polish.strip_drafts
+        self.assertEqual(strip("<!-- 草稿：甲 -->\n<!-- 分析之：x -->\n乙。"), "乙。")
+        self.assertEqual(strip("甲。\n\n<!-- 草稿：甲。 -->\n<!-- 分析之 -->\n乙。"), "乙。")  # 先寫了一次正文
+        self.assertEqual(strip("<!-- 草稿 -->\n<!-- 分析之 -->\n<!-- 定稿：乙。 -->"), "乙。")
+        self.assertEqual(strip("<!-- 草稿 -->\n<!-- 分析之 -->\n定稿：乙。"), "乙。")
+        self.assertEqual(strip("<!-- 草稿 -->\n<!-- 分析之 -->\n整則開場白的定稿：\n\n乙。"), "乙。")
+        self.assertIsNone(strip("<!-- 草稿 -->\n<!-- 分析之：沒有關閉\n乙。"))
+        self.assertIsNone(strip("<!-- 草稿 -->\n<!-- 分析之 -->"))
+
+    def test_find_and_apply_rewrites(self):
+        texts = ["他頓了頓。「走吧。」", "這不是傘，而是劍。",
+                 "<START>\n{{user}}: 你頓了頓？\n{{char}}: 「坐。」"]
+        issues = polish.find_issues(texts)
+        self.assertEqual([i.sentence for i in issues], ["他頓了頓。", "這不是傘，而是劍。"])
+        self.assertTrue(polish.find_issues(["他顿了顿。"]))  # 簡體
+        new, changed = polish.apply_rewrites(
+            texts, issues, polish.parse_rewrites("1. 他把門推開。\n2. 這不是傘，而是刀。\n9. x", 2))
+        self.assertEqual((new[0], new[1], changed), ("他把門推開。「走吧。」", texts[1], 1))  # 沒改好的保留原句
+
+    def test_draft_review_and_polish(self):
+        Path("data/roles_json").mkdir(parents=True)
+        Path("data/roles_json/林夜.json").write_text('[{"name": "林夜", "aliases": []}]')
+        self.configure(draft_review=True, polish_cards=True, greeting_styles=["scene", "daily"])
+
+        def reply(b):
+            text = user_text(b)
+            if "製作角色卡" in text:
+                return ok({"name": "林夜", "description": "d", "first_mes": "原本的"})
+            if "需要改寫" in text:
+                return "1. 他推開門。", "stop"
+            if "再寫一則" in text:
+                return "<!-- 草稿 -->\n<!-- 分析之 -->\n他頓了頓。", "stop"
+            return "<!-- 沒有關閉", "stop"  # 主要開場白一直失敗：保留原本的
+        FakeAPI.reply = reply
+        cards.main()
+        data = read_json("data/cards/林夜.json")["data"]
+        self.assertEqual((data["first_mes"], data["alternate_greetings"]), ("原本的", ["他推開門。"]))
 
     def test_setup_lists_every_greeting_style(self):
         import run_all

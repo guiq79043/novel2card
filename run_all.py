@@ -579,6 +579,12 @@ def run_setup():
     cfg["track_changes"] = _ask_bool("追蹤角色隨劇情的變化", False)
     print()
 
+    print(dim("  草稿模式：開場白先寫草稿、分析套話、再寫定稿。生成角色卡的輸出費用約多八成"))
+    cfg["draft_review"] = _ask_bool("開啟草稿模式", False)
+    print(dim("  口癖修補：程式找出套話，只讓模型改寫那幾句。每個角色最多多一次小請求"))
+    cfg["polish_cards"] = _ask_bool("開啟口癖修補", False)
+    print()
+
     print(dim("  長篇主角的資料可能有十萬字，模型容易抓不到重點"))
     print(dim("  開啟後，超過 30000 字時由程式平均挑選前、中、後期的內容（不改寫，不多花請求）"))
     cfg["limit_character_data"] = _ask_bool("限制送給模型的角色資料量", False)
@@ -677,6 +683,8 @@ def run_setup():
         ("世界書模板",       cfg["worldbook_template"]),
         ("主角重點擷取",     "、".join("/".join(g) for g in cfg["focus_characters"]) or "（無）"),
         ("追蹤變化",         "開啟" if cfg["track_changes"] else "關閉"),
+        ("草稿模式",         "開啟" if cfg["draft_review"] else "關閉"),
+        ("口癖修補",         "開啟" if cfg["polish_cards"] else "關閉"),
         ("限制資料量",       "開啟" if cfg["limit_character_data"] else "關閉"),
         ("別名合併",         "開啟" if cfg["alias_merge"] else "關閉"),
         ("次要角色門檻",      str(cfg["minor_role_threshold"])),
