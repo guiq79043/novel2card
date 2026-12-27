@@ -9,6 +9,7 @@
 # 選用的額外擷取，各自多一次請求、各有獨立進度，可以事後再開啟：
 #   focus_characters → 只仔細整理主角
 #   track_changes    → 只整理角色的變化（心態、關係、身體、催眠等）
+#   track_motives    → 只整理角色這樣做的原因
 # 必須緊接在同一個 chunk 之後送出：小說部分完全相同，API 的前綴快取才來得及命中。
 
 import json
@@ -34,8 +35,9 @@ from core.file_utils import (
 )
 from core.progress import ProgressTracker
 from core.prompts import (
-    CHARACTER_FIELDS, CHARACTER_LIST_FIELDS, EXTRACT_PLACEHOLDERS,
+    CHARACTER_FIELDS, CHARACTER_LIST_FIELDS, EXTRACT_PLACEHOLDERS, MOTIVE_BASES,
     build_changes_messages, build_extract_messages, build_focus_messages,
+    build_motives_messages,
 )
 
 
@@ -87,6 +89,30 @@ def _clean_changes(items: list) -> list[dict]:
         name, changes = _text(item.get("name")), _string_list(item.get("changes"))
         if name and changes:
             valid.append({"name": name, "changes": changes})
+    return valid
+
+
+def _clean_motives(items: list) -> list[dict]:
+    """整理成「做了什麼 → 為什麼（依據）」一句話，後續步驟不必處理巢狀結構。"""
+    valid = []
+    for item in items:
+        if not isinstance(item, dict) or not isinstance(item.get("motives"), list):
+            continue
+        name, motives = _text(item.get("name")), []
+        for motive in item["motives"]:
+            if not isinstance(motive, dict):
+                continue
+            action, reason = _text(motive.get("action")), _text(motive.get("reason"))
+            if not action:
+                continue
+            basis = _text(motive.get("basis"))
+            if not reason:
+                basis = "未說明"
+            elif basis not in MOTIVE_BASES:
+                basis = "從行動推測"  # 沒有照規定填，當成最不確定的一種
+            motives.append(f"{action} → {'沒有說明' if basis == '未說明' else f'{reason}（{basis}）'}")
+        if name and motives:
+            valid.append({"name": name, "motives": motives})
     return valid
 
 
@@ -149,6 +175,7 @@ _TARGETS = {
 }
 _FOCUS   = _Target("主角", "focus", "focus", _clean_characters)
 _CHANGES = _Target("變化", "changes", "changes", _clean_changes)
+_MOTIVES = _Target("動機", "motives", "motives", _clean_motives)
 
 
 # ============================================================
@@ -277,6 +304,8 @@ def run_extraction(*keys: str):
         extras["focus"] = (_FOCUS, "主角重點擷取", build_focus_messages)
     if get("track_changes", False) and "characters" in keys:
         extras["changes"] = (_CHANGES, "狀態變化擷取", build_changes_messages)
+    if get("track_motives", False) and "characters" in keys:
+        extras["motives"] = (_MOTIVES, "動機擷取", build_motives_messages)
 
     # 主角名單改變時，額外擷取需要重做
     signature = json.dumps(groups, ensure_ascii=False)

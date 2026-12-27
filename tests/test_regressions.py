@@ -784,6 +784,47 @@ class PipelineCase(unittest.TestCase):
         self.assertEqual(self.call(), "好")
         self.assertGreater(api._cooldown_until, time.monotonic())
 
+    # ---------- 動機 ----------
+
+    def test_motives_reach_the_card(self):
+        self.configure(max_chunk_chars=30, track_motives=True, track_changes=True)
+        self.write_and_split(f"第1章\n甲{'字' * 20}\n第2章\n乙{'字' * 20}\n")
+        motives = [
+            {"action": "送米", "reason": "想還債", "basis": "原文寫明"},
+            {"action": "拔劍", "reason": "", "basis": "原文寫明"},
+            {"action": "送傘", "reason": "不想欠人", "basis": "亂填"},
+            {"action": "做了什麼", "reason": "x", "basis": "原文寫明"},
+            "不是物件",
+        ]
+
+        def reply(b):
+            text = user_text(b)
+            if "為什麼這樣做，" in text or "為什麼這樣做。" in text:
+                return ok({"characters": [{"name": "夜哥", "motives": motives}, {"name": "x", "motives": None}]})
+            if "發生了什麼變化" in text:
+                return ok({"characters": [{"name": "林夜", "changes": ["a → b"]}]})
+            if "<角色清單>" in text:
+                return ok([{"canonical": "林夜", "aliases": []}])
+            if "製作角色卡" in text:
+                return ok({"name": "林夜", "description": "d", "personality": "寡言", "motivation": ["想還債。", "因為小時候挨過餓，所以…", ""]})
+            return ok({"characters": [{"name": "林夜", "aliases": ["夜哥"]}]})
+        FakeAPI.reply = reply
+        characters.main()
+        self.assertEqual(len(FakeAPI.requests), 6)
+        prefixes = {user_text(r).split("</小說>")[0] for r in FakeAPI.requests}
+        self.assertEqual(len(prefixes), 2)  # 同一段的三次請求前綴相同，可命中快取
+        merge.main()
+        self.configure(limit_character_data=True, character_data_max_chars=60)
+        cards.main()
+        text = user_text(FakeAPI.requests[-1])
+        self.assertIn("送傘 → 不想欠人（從行動推測）", text)
+        self.assertIn("角色的動機：", text)
+        self.assertNotIn("做了什麼 →", text)
+        entry = read_json("data/roles_json/林夜.json")[0]
+        self.assertEqual(entry["motives"], ["送米 → 想還債（原文寫明）", "拔劍 → 沒有說明", "送傘 → 不想欠人（從行動推測）"])
+        personality = read_json("data/cards/林夜.json")["data"]["personality"]
+        self.assertTrue(personality.startswith("寡言\n\n- 想還債。\n以上是 {{char}} 的內心"))
+
     # ---------- 狀態變化 ----------
 
     def test_changes_become_timeline(self):

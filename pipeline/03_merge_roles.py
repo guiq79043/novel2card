@@ -227,14 +227,14 @@ def split_minor_roles(
 
 
 # ============================================================
-#  狀態變化
+#  額外擷取的資料：狀態變化、動機
 # ============================================================
 
-def attach_changes(merged: dict[str, list], changes_dir: Path):
+def attach_extra(merged: dict[str, list], response_dir: Path, field: str, label: str):
     """
-    將狀態變化附加到對應角色同一個 chunk 的條目上。
+    將額外擷取的資料（field）附加到對應角色同一個 chunk 的條目上。
 
-    變化是獨立擷取的，用的可能是別名，因此以合併後的別名表查找。
+    這些資料是獨立擷取的，用的可能是別名，因此以合併後的別名表查找。
     同一個稱呼對應到多人時，選在該 chunk 有出場的；仍無法確定就略過，不亂猜。
     """
     owners: dict[str, set[str]] = defaultdict(set)
@@ -246,7 +246,7 @@ def attach_changes(merged: dict[str, list], changes_dir: Path):
                     owners[name].add(canonical)
 
     count, unknown = 0, set()
-    for rf in response_files(changes_dir):
+    for rf in response_files(response_dir):
         data  = read_json(rf)
         chunk = data["chunk"]
         for item in data["characters"]:
@@ -264,12 +264,12 @@ def attach_changes(merged: dict[str, list], changes_dir: Path):
             if entry is None:
                 entry = {"name": canonical, "aliases": [], "來源": chunk}
                 merged[canonical] = _story_order([*merged[canonical], entry])
-            entry["changes"] = [*entry.get("changes", []), *item["changes"]]
-            count += len(item["changes"])
+            entry[field] = [*entry.get(field, []), *item[field]]
+            count += len(item[field])
 
-    log.success(f"已附加 {count} 筆狀態變化")
+    log.success(f"已附加 {count} 筆{label}")
     if unknown:
-        log.warning(f"以下名稱的變化無法對應到角色，已略過：{'、'.join(sorted(unknown))}")
+        log.warning(f"以下名稱的{label}無法對應到角色，已略過：{'、'.join(sorted(unknown))}")
 
 
 # ============================================================
@@ -339,12 +339,16 @@ def main():
         log.info("全文只有一個 chunk，不篩選次要角色")
         threshold = 0
     major, minor = split_minor_roles(merged, threshold, {g[0] for g in groups})
-    if get("track_changes", False):
-        # 在篩選之後才附加，避免影響出現次數；字典不同但條目共用，分開處理
-        everyone = {**major, **minor}
-        attach_changes(everyone, Path(get("changes_response_dir", "data/responses/changes")))
-        major = {name: everyone[name] for name in major}
-        minor = {name: everyone[name] for name in minor}
+    # 在篩選之後才附加，避免影響出現次數；字典不同但條目共用，合起來處理再分開
+    everyone = {**major, **minor}
+    for setting, field, label in (
+        ("track_changes", "changes", "狀態變化"), ("track_motives", "motives", "動機"),
+    ):
+        if get(setting, False):
+            folder = Path(get(f"{field}_response_dir", f"data/responses/{field}"))
+            attach_extra(everyone, folder, field, label)
+    major = {name: everyone[name] for name in major}
+    minor = {name: everyone[name] for name in minor}
     log.info(f"主要角色：{len(major)} 個｜次要角色：{len(minor)} 個")
 
     # ── 第四步：輸出 ───────────────────────────────────────
