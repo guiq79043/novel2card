@@ -889,6 +889,31 @@ class PipelineCase(unittest.TestCase):
         self.configure(extract_mode="separate")
         self.assertEqual(run_all.flow_full_all(), ["1", "2", "3", "4", "5", "6"])
 
+    def test_quoted_settings_keep_their_meaning(self):
+        self.configure(track_changes="false", polish_cards="true", focus_characters="[]",
+                       prices="{}", max_workers="4", api_sleep_interval="0.5",
+                       novel_title="1984", extract_thinking_mode="auto")
+        cfg = config.load_config()
+        self.assertEqual(
+            [cfg[k] for k in ("track_changes", "polish_cards", "focus_characters", "prices",
+                              "max_workers", "api_sleep_interval", "novel_title",
+                              "extract_thinking_mode")],
+            [False, True, [], {}, 4, 0.5, "1984", "auto"],
+        )
+        self.configure(focus_characters="林夜/夜哥, 蘇晴", prices="亂填")
+        self.assertEqual(config.focus_groups(), [["林夜", "夜哥"], ["蘇晴"]])
+        FakeAPI.reply = lambda b: ("好", "stop")
+        with usage.step("測試"):  # 單價填錯不能讓步驟失敗
+            self.assertEqual(self.call(), "好")
+
+    def test_saved_config_round_trips(self):
+        cfg = {"a": "auto", "b": "false", "c": "", "d": "第一行\n「二」: \"x\" # y\n" + "長 字" * 80,
+               "e": False, "f": [["林夜", "夜哥"]], "g": {}, "h": 0, "i": {"rule": 100}, "j": None}
+        text = config.dump_config(cfg)
+        self.assertEqual(yaml.safe_load(text), cfg)
+        self.assertIn('a: "auto"\n', text)
+        self.assertNotIn("...", text)
+
     def test_content_filter_reports_where_it_stopped(self):
         for text, expected in (("寫到這裡", "斷在：…寫到這裡"), ("", "一個字都還沒輸出")):
             FakeAPI.reply = lambda b, t=text: (t, "content_filter")

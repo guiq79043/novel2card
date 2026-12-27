@@ -50,8 +50,48 @@ def load_config(force_reload: bool = False) -> dict:
     if _config_cache is None or force_reload:
         ensure_config_file()
         with open(_config_path, "r", encoding="utf-8-sig") as f:
-            _config_cache = {**(yaml.safe_load(f) or {}), **_overrides}
+            values = yaml.safe_load(f) or {}
+        _config_cache = {**_unquote(values), **_overrides}
     return _config_cache
+
+
+def _unquote(values: dict) -> dict:
+    """
+    還原被多加引號的設定，例如 track_changes: "false"、prices: "{}"。
+    不處理的話，非空字串 "false" 會被當成開啟。
+    以範本裡的型別為準，書名這類本來就是文字的設定不會被改動。
+    """
+    example = Path(_config_path).parent / EXAMPLE_NAME
+    if not example.exists():
+        return values
+    with open(example, "r", encoding="utf-8-sig") as f:
+        defaults = yaml.safe_load(f) or {}
+
+    fixed = dict(values)
+    for key, value in values.items():
+        default = defaults.get(key)
+        if not isinstance(value, str) or default is None or isinstance(default, str):
+            continue
+        try:
+            parsed = yaml.safe_load(value)
+        except yaml.YAMLError:
+            continue
+        is_number = type(default) in (int, float) and type(parsed) in (int, float)
+        if is_number or type(parsed) is type(default):
+            fixed[key] = parsed
+    return fixed
+
+
+def dump_config(values: dict) -> str:
+    """轉成 config.yaml 的內容。文字一律加引號且不折行，和範本的寫法一致。"""
+    lines = []
+    for key, value in values.items():
+        if isinstance(value, str):
+            text = yaml.dump(value, default_style='"', allow_unicode=True, width=float("inf"))
+            lines.append(f"{key}: {text}")
+        else:
+            lines.append(yaml.dump({key: value}, allow_unicode=True, sort_keys=False))
+    return "".join(lines)
 
 
 def set_overrides(values: dict):
