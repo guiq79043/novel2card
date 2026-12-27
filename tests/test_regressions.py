@@ -19,12 +19,14 @@ import yaml
 
 import core.api_client as api
 import core.config as config
+import core.prompts as prompts
 from core.errors import StepError
 from core.file_utils import decode_novel, read_json
 
 split      = importlib.import_module("pipeline.01_split_novel")
 characters = importlib.import_module("pipeline.02a_extract_characters")
 worldbook  = importlib.import_module("pipeline.02b_extract_worldbook")
+combined   = importlib.import_module("pipeline.02_extract_combined")
 merge      = importlib.import_module("pipeline.03_merge_roles")
 cards      = importlib.import_module("pipeline.04_create_cards")
 make_book  = importlib.import_module("pipeline.05_create_worldbook")
@@ -243,12 +245,19 @@ class PipelineCase(unittest.TestCase):
         merge.main()
         self.assertFalse(Path("data/roles_json/林夜.json").exists())
 
+    def test_merged_entries_follow_story_order(self):
+        raw = {"林夜": [{"name": "林夜", "來源": "chunk_001"}, {"name": "林夜", "來源": "chunk_003"}],
+               "夜哥": [{"name": "夜哥", "來源": "chunk_002"}]}
+        merged = merge.merge_by_alias(raw, {"林夜": "林夜", "夜哥": "林夜"})
+        self.assertEqual([e["來源"][-1] for e in merged["林夜"]], ["1", "2", "3"])
+
     def test_alias_merge_across_batches(self):
         self.configure(alias_merge_batch_size=2, minor_role_threshold=0)
         self.write_roles({"林夜": 5, "蘇晴": 4, "老王": 2, "夜哥": 1})
 
         def reply(b):
-            names = [l[2:] for l in user_text(b).splitlines() if l.startswith("- ")]
+            listing = user_text(b).split("<角色清單>\n")[1].split("\n</角色清單>")[0]
+            names = [json.loads(line)["name"] for line in listing.splitlines()]
             pair = "林夜" in names and "夜哥" in names
             return ok([{"canonical": n, "aliases": ["夜哥"] if pair and n == "林夜" else []}
                        for n in names if not (pair and n == "夜哥")])
@@ -285,7 +294,7 @@ class PipelineCase(unittest.TestCase):
         self.configure(retry_limit=1)
 
         def reply(b, fail):
-            name = user_text(b).split("條目名稱：")[1].split("\n")[0]
+            name = user_text(b).split("名稱：")[1].split("\n")[0]
             return (500, "boom") if name in fail else ok({"name": name, "keywords": [], "content": "內容"})
         FakeAPI.reply = lambda b: reply(b, {"C"})
         with self.assertRaises(StepError):
@@ -304,12 +313,67 @@ class PipelineCase(unittest.TestCase):
         self.assertIs(entries["0"]["disable"], False)
         self.assertGreater(self.book("規則")["0"]["order"], entries["0"]["order"])
 
-    def test_minimal_template_still_extracts_worldbook(self):
-        self.configure(extract_template="minimal")
-        FakeAPI.reply = lambda b: ok({"world_entries": []})
+    # ---------- 擷取方式與提示詞 ----------
+
+    CHAR  = {"name": "林夜", "aliases": "夜哥", "quotes": ["「滾。」"]}
+    ENTRY = {"type": "rule", "name": "血契", "keywords": ["血契"], "content": "x"}
+
+    def asked(self, body):
+        text = user_text(body)
+        return ('"characters"' in text, '"world_entries"' in text)
+
+    def test_single_target_prompts_only_ask_for_that_part(self):
         self.write_and_split("內容")
+        for template in ("minimal", "standard", "detailed", "single"):
+            with self.subTest(template=template):
+                self.configure(extract_template=template)
+                shutil.rmtree("data/responses", ignore_errors=True)
+                for f in Path("data").glob("progress_*"):
+                    f.unlink()
+                FakeAPI.reply = lambda b: ok({"characters": [self.CHAR], "world_entries": [self.ENTRY]})
+                characters.main()
+                self.assertEqual(self.asked(FakeAPI.requests[-1]), (True, False))
+                worldbook.main()
+                self.assertEqual(self.asked(FakeAPI.requests[-1]), (False, True))
+        # 兩次請求在小說結束之前完全相同，才能重用前綴快取
+        first, second = FakeAPI.requests[-2:]
+        self.assertEqual(first["messages"][0], second["messages"][0])
+        self.assertEqual(*[user_text(b).split("</小說>")[0] for b in (first, second)])
+
+    def test_combined_extraction_writes_both_and_resumes_missing_part(self):
+        self.write_and_split("內容")
+        FakeAPI.reply = lambda b: ok({"characters": [self.CHAR]})  # 漏了世界書
+        with self.assertRaises(StepError):
+            combined.main()
+        self.assertEqual(self.asked(FakeAPI.requests[-1]), (True, True))
+        saved = read_json("data/responses/characters/chunk_001.json")["characters"][0]
+        self.assertEqual((saved["aliases"], saved["quotes"]), (["夜哥"], ["「滾。」"]))
+
+        FakeAPI.reply = lambda b: ok({"world_entries": [self.ENTRY]})
+        combined.main()
+        self.assertEqual(self.asked(FakeAPI.requests[-1]), (False, True))
+        self.assertTrue(Path("data/responses/worldbook/chunk_001.json").exists())
+
+        count = len(FakeAPI.requests)
+        characters.main()
         worldbook.main()
-        self.assertIn('"type": "location', user_text(FakeAPI.requests[0]))
+        self.assertEqual(len(FakeAPI.requests), count)
+
+    def test_flow_follows_extract_mode(self):
+        import run_all
+        self.assertEqual(run_all.flow_full_all(), ["1", "7", "4", "5", "6"])
+        self.configure(extract_mode="separate")
+        self.assertEqual(run_all.flow_full_all(), ["1", "2", "3", "4", "5", "6"])
+
+    def test_prompt_settings(self):
+        self.configure(global_hint="「我」是林夜", output_language="繁體中文")
+        card = prompts.build_card_messages("林夜", "資料")
+        self.assertIn("「我」是林夜", card[0]["content"])
+        self.assertIn("使用繁體中文書寫", card[1]["content"])
+        self.assertIn("「我」是林夜", prompts.build_alias_messages([])[0]["content"])
+        self.configure(card_template="custom_1")
+        with self.assertRaises(StepError):  # 還沒填寫的自定義模板
+            prompts.build_card_messages("林夜", "資料")
 
 
 if __name__ == "__main__":

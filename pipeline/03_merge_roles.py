@@ -26,6 +26,7 @@ from core.api_client import (
     make_extract_client, make_analyze_client,
     call_api, parse_json_response,
 )
+from core.prompts import build_alias_messages
 import core.logger as log
 
 
@@ -75,34 +76,30 @@ def collect_all_characters(char_response_dir: Path) -> dict[str, list]:
 #  第二步：別名合併（模型判斷）
 # ============================================================
 
-_ALIAS_MERGE_SYSTEM = """\
-你是一位小說角色分析 AI，負責判斷哪些名字指的是同一個角色。
-
-判斷依據：
-- 同一人物的本名、字號、稱謂、綽號、外號應合併
-- 例如「諸葛亮」和「孔明」是同一人，「林黛玉」和「黛玉」是同一人
-- 不同角色的名字即使相似也不能合併
-- 若無法確定，保守判斷（不合併）
-
-請嚴格按照以下 JSON 格式輸出，禁止任何額外說明：
-[
-  {
-    "canonical": "主名（選擇最完整、最常用的名字）",
-    "aliases": ["其他名字1", "其他名字2"]
-  }
-]
-
-每個名字只能出現在一個群組中。沒有別名的角色也要列出，aliases 填空陣列。
-"""
-
-
-def _build_alias_prompt(names: list[str]) -> str:
-    names_text = "\n".join(f"- {n}" for n in names)
-    return f"請分析以下角色名字清單，判斷哪些是同一個角色的不同稱呼：\n\n{names_text}"
+def build_profiles(raw: dict[str, list]) -> dict[str, dict]:
+    """
+    為每個名字整理判斷別名所需的線索。
+    只看名字無法分辨「夜哥」是誰，因此附上擷取時記錄的別稱與身份。
+    """
+    profiles = {}
+    for name, entries in raw.items():
+        aliases = dict.fromkeys(a for e in entries for a in e.get("aliases") or [])
+        aliases.pop(name, None)
+        clues = [
+            str(e[field])[:80]
+            for field in ("background", "relationships")
+            for e in entries if e.get(field)
+        ]
+        profiles[name] = {
+            "name":     name,
+            "aliases":  list(aliases)[:10],
+            "identity": "；".join(dict.fromkeys(clues[:1] + clues[-1:])),
+        }
+    return profiles
 
 
 def detect_aliases_batch(
-    names: list[str],
+    profiles: list[dict],
     client,
     model: str,
     analyze_client,
@@ -111,18 +108,13 @@ def detect_aliases_batch(
     max_tokens: int | None,
 ) -> list[dict] | None:
     """
-    送一批名字給模型判斷別名關係。
+    送一批角色給模型判斷別名關係。
     回傳 [{"canonical": ..., "aliases": [...]}, ...] 或 None（失敗）。
     """
-    messages = [
-        {"role": "system", "content": _ALIAS_MERGE_SYSTEM},
-        {"role": "user",   "content": _build_alias_prompt(names)},
-    ]
-
     raw = call_api(
         client=client,
         model=model,
-        messages=messages,
+        messages=build_alias_messages(profiles),
         temperature=0.1,   # 低溫度，減少模型隨機合併
         max_tokens=max_tokens,
         thinking_mode=thinking_mode,
@@ -179,6 +171,7 @@ def _apply_groups(result: list, batch: list[str], alias_map: dict[str, str]):
 
 def build_alias_map(
     names: list[str],
+    profiles: dict[str, dict],
     client,
     model: str,
     analyze_client,
@@ -207,7 +200,7 @@ def build_alias_map(
         log.debug(f"第 {i}/{len(batches)} 批（{len(batch)} 個名字）")
 
         result = detect_aliases_batch(
-            names=batch,
+            profiles=[profiles[n] for n in batch],
             client=client,
             model=model,
             analyze_client=analyze_client,
@@ -245,8 +238,10 @@ def merge_by_alias(
         canonical = alias_map.get(name, name)
         merged[canonical].extend(entries)
 
-    # 在每個條目中記錄原始名字（方便追蹤）
     for canonical, entries in merged.items():
+        # 不同稱呼的條目交錯排回章節順序，生成角色卡時才能判斷角色的前後變化
+        entries.sort(key=lambda e: (len(e.get("來源", "")), e.get("來源", "")))
+        # 在每個條目中記錄原始名字（方便追蹤）
         for entry in entries:
             if "原始名字" not in entry:
                 entry["原始名字"] = entry.get("name", canonical)
@@ -356,6 +351,7 @@ def main():
     if alias_merge:
         alias_map = build_alias_map(
             names=names,
+            profiles=build_profiles(raw),
             client=alias_client,
             model=alias_model,
             analyze_client=analyze_client,

@@ -36,7 +36,7 @@ from core.file_utils import (
 from core.api_client import (
     make_analyze_client, call_api, parse_json_response,
 )
-from core.prompts import get_worldbook_prompt
+from core.prompts import build_worldbook_messages
 from core.progress import ProgressTracker
 import core.logger as log
 
@@ -184,65 +184,21 @@ def apply_whitelist(
 #  第三步：生成單一條目
 # ============================================================
 
-_WORLDBOOK_ENTRY_SCHEMA = """\
-請嚴格依照以下 JSON 格式輸出，禁止輸出任何額外文字或 markdown 標記：
-
-{
-  "name": "條目名稱",
-  "keywords": ["觸發關鍵字1", "關鍵字2"],
-  "content": "注入到上下文的最終內容",
-  "comment": "給人類閱讀的一句話備註"
-}
-"""
-
-
-def _build_generation_prompt(raw_entry: dict, worldbook_prompt: str) -> str:
-    """組合送給模型的完整 prompt。"""
-    raw_text = "\n\n".join(raw_entry["raw_contents"])
-    base_kws = "、".join(raw_entry["keywords"]) if raw_entry["keywords"] else "（無）"
-
-    return (
-        f"{worldbook_prompt}"
-        f"條目名稱：{raw_entry['name']}\n"
-        f"條目類型：{raw_entry['type']}\n"
-        f"原始擷取的關鍵字（請以此為基礎補充修正）：{base_kws}\n\n"
-        f"原始資料（來自不同章節，可能有重複或矛盾，請整合）：\n"
-        f"{raw_text}\n\n"
-        f"{_WORLDBOOK_ENTRY_SCHEMA}"
-    )
-
-
 def generate_entry(
     pkey: str,
     raw_entry: dict,
     client,
     pro_model: str,
     thinking_mode,
-    worldbook_prompt: str,
 ) -> dict | None:
     """
     使用高性能模型生成單一世界書條目。
     成功回傳解析後的 dict，失敗回傳 None。
     """
-    messages = [
-        {
-            "role": "system",
-            "content": (
-                "你是一位專業的 SillyTavern 世界書條目製作 AI。"
-                "請根據提供的原始資料，生成一個完整、準確的世界書條目。"
-                "只回傳 JSON，禁止任何額外說明。"
-            ),
-        },
-        {
-            "role": "user",
-            "content": _build_generation_prompt(raw_entry, worldbook_prompt),
-        },
-    ]
-
     raw_content = call_api(
         client=client,
         model=pro_model,
-        messages=messages,
+        messages=build_worldbook_messages(raw_entry),
         temperature=0.4,
         max_tokens=max_tokens_for("analyze"),
         thinking_mode=thinking_mode,
@@ -385,7 +341,6 @@ def main():
         raise StepError(f"找不到 {wb_response_dir}，請先執行步驟 02b 擷取世界書資料")
 
     client = make_analyze_client()
-    worldbook_prompt = get_worldbook_prompt()
 
     # ── 第一步：收集並合併原始條目 ─────────────────────────
     log.section("第一步：收集並合併原始世界書條目")
@@ -449,7 +404,6 @@ def main():
             client=client,
             pro_model=pro_model,
             thinking_mode=thinking_mode,
-            worldbook_prompt=worldbook_prompt,
         )
 
         if result is not None:

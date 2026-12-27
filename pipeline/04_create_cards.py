@@ -20,7 +20,7 @@ from core.api_client import (
     make_analyze_client, call_api,
     parse_json_response,
 )
-from core.prompts import get_card_prompt
+from core.prompts import CHARACTER_FIELDS, build_card_messages
 import core.logger as log
 
 
@@ -84,6 +84,22 @@ def _safe_str(val) -> str:
     return str(val)
 
 
+def _entry_lines(entry: dict) -> list[str]:
+    """將一筆擷取資料轉成「標籤：內容」的文字行，略過空欄位。"""
+    lines = []
+    aliases = entry.get("aliases") or []
+    if aliases:
+        lines.append(f"別名：{'、'.join(aliases)}")
+    for key, label in CHARACTER_FIELDS.items():
+        value = entry.get(key)
+        if not value:
+            continue
+        if isinstance(value, list):
+            value = "".join(f"\n  - {v}" for v in value)
+        lines.append(f"{label}：{value}")
+    return lines
+
+
 # ============================================================
 #  草稿卡建構（生成失敗時的備援）
 # ============================================================
@@ -94,25 +110,11 @@ def build_draft_card(character_name: str, entries: list, novel_title: str) -> di
     格式符合 chara_card_v3，內容欄位保留原始擷取資料，
     讓使用者手動補完後可直接導入 SillyTavern。
     """
-    field_labels = {
-        "appearance":    "外貌",
-        "personality":   "性格",
-        "speech_pattern":"說話方式",
-        "background":    "背景",
-    }
-
     raw_parts = []
     for i, entry in enumerate(entries, 1):
         if not isinstance(entry, dict):
             continue
-        lines = [f"【資料來源 {i}：{entry.get('來源', '未知')}】"]
-        for key, label in field_labels.items():
-            val = entry.get(key, "")
-            if val:
-                lines.append(f"{label}：{val}")
-        aliases = entry.get("aliases", [])
-        if aliases:
-            lines.append(f"別名：{'、'.join(aliases)}")
+        lines = [f"【資料來源 {i}：{entry.get('來源', '未知')}】", *_entry_lines(entry)]
         if len(lines) > 1:
             raw_parts.append("\n".join(lines))
 
@@ -149,25 +151,11 @@ def build_draft_card(character_name: str, entries: list, novel_title: str) -> di
 
 def build_character_summary(entries: list, character_name: str) -> str:
     """將多筆角色擷取記錄整合成結構化文字，送給模型生成角色卡。"""
-    field_labels = {
-        "appearance":    "外貌特徵",
-        "personality":   "性格描述",
-        "speech_pattern":"說話方式",
-        "background":    "背景資訊",
-    }
-
     parts = []
     for i, entry in enumerate(entries, 1):
         if not isinstance(entry, dict):
             continue
-        lines = [f"=== 資料來源 {i}（{entry.get('來源', '未知')}）==="]
-        for key, label in field_labels.items():
-            val = entry.get(key, "")
-            if val:
-                lines.append(f"{label}：{val}")
-        aliases = entry.get("aliases", [])
-        if aliases:
-            lines.append(f"別名／稱呼：{'、'.join(aliases)}")
+        lines = [f"=== 段落 {i} ===", *_entry_lines(entry)]
         if len(lines) > 1:
             parts.append("\n".join(lines))
 
@@ -222,28 +210,12 @@ def process_single_character(
     對單一角色執行角色卡生成。
     成功回傳 chara_card_v3 dict，失敗回傳 None。
     """
-    summary     = build_character_summary(entries, character_name)
-    card_prompt = get_card_prompt()
-
-    messages = [
-        {
-            "role": "system",
-            "content": (
-                "你是一位專業的 SillyTavern 角色卡製作 AI，"
-                "擅長將小說角色資料轉化為生動且一致的角色卡。"
-                "請只回傳 JSON 格式的結果，不要包含任何額外說明或 markdown 標記。"
-            ),
-        },
-        {
-            "role": "user",
-            "content": card_prompt + summary,
-        },
-    ]
+    summary = build_character_summary(entries, character_name)
 
     raw_content = call_api(
         client=client,
         model=pro_model,
-        messages=messages,
+        messages=build_card_messages(character_name, summary),
         temperature=0.5,
         max_tokens=max_tokens_for("analyze"),
         thinking_mode=thinking_mode,

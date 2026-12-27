@@ -48,7 +48,7 @@ MAIN_MENU = [
      "full_char"),
 
     ("b", "完整流程（角色卡 + 世界書）",
-     "01 → 02a → 02b → 03 → 04 → 05 全部執行",
+     "01 → 擷取角色與世界書 → 03 → 04 → 05 全部執行",
      "full_all"),
 
     ("c", "單獨執行世界書流程",
@@ -95,12 +95,23 @@ STEPS = [
     ("6", "05 生成世界書",
      "使用高性能模型生成 SillyTavern lorebook",
      "pipeline.05_create_worldbook"),
+
+    ("7", "02 合併擷取（角色 + 世界書）",
+     "讀一次全文同時擷取兩者，可取代 02a 和 02b",
+     "pipeline.02_extract_combined"),
 ]
 
 # 預設流程組合
 FLOW_FULL_CHAR    = ["1", "2", "4", "5"]
-FLOW_FULL_ALL     = ["1", "2", "3", "4", "5", "6"]
 FLOW_WORLDBOOK    = ["3", "6"]
+
+
+def flow_full_all() -> list[str]:
+    """完整流程（角色卡 + 世界書），擷取方式依 extract_mode 決定。"""
+    from core.config import load_config
+    mode = load_config(force_reload=True).get("extract_mode")
+    extract = ["2", "3"] if mode == "separate" else ["7"]
+    return ["1", *extract, "4", "5", "6"]
 
 
 # ============================================================
@@ -501,6 +512,15 @@ def run_setup():
         default="standard",
     )
     print()
+    cfg["extract_mode"] = _ask_choice(
+        "同時製作角色卡和世界書時的擷取方式（只做其中一種時不受影響）：",
+        {
+            "combined": "讀一次全文同時擷取，較省錢（推薦）",
+            "separate": "分兩次各自擷取，較貴但更專注，長篇求細節時使用",
+        },
+        default="combined",
+    )
+    print()
     cfg["card_template"] = _ask_choice(
         "角色卡生成模板（控制角色卡的風格）：",
         _CARD_TEMPLATE_DESC,
@@ -512,6 +532,9 @@ def run_setup():
         _WORLDBOOK_TEMPLATE_DESC,
         default="narrative",
     )
+
+    print()
+    cfg["output_language"] = _ask_input("角色卡與世界書的語言（留空 = 與小說相同，例如：繁體中文）", "")
 
     # ── [6/8] 角色合併設定 ─────────────────────────────────
     print()
@@ -598,6 +621,8 @@ def run_setup():
         ("每段最大字元",      str(cfg["max_chunk_chars"])),
         ("輸出上限",         f"擷取 {cfg['extract_max_tokens'] or '模型上限'}／生成 {cfg['analyze_max_tokens'] or '模型上限'}"),
         ("擷取模板",         cfg["extract_template"]),
+        ("合併擷取",         "是" if cfg["extract_mode"] == "combined" else "否"),
+        ("輸出語言",         cfg["output_language"] or "與小說相同"),
         ("角色卡模板",       cfg["card_template"]),
         ("世界書模板",       cfg["worldbook_template"]),
         ("別名合併",         "開啟" if cfg["alias_merge"] else "關閉"),
@@ -799,10 +824,11 @@ def handle_main_menu(choice: str):
         pause()
 
     elif choice == "b":
-        print_flow_preview(FLOW_FULL_ALL)
+        flow = flow_full_all()
+        print_flow_preview(flow)
         ans = ask("  確認執行？[y/n]：", ["y", "n"])
         if ans == "y":
-            run_steps(FLOW_FULL_ALL)
+            run_steps(flow)
         pause()
 
     elif choice == "c":

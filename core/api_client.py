@@ -11,6 +11,7 @@ from openai import OpenAI, APIStatusError
 
 import core.logger as log
 from core.config import get, max_tokens_for
+from core.prompts import build_repair_messages
 
 
 # ============================================================
@@ -59,18 +60,7 @@ def _rescue_json_model(raw: str, client: OpenAI, model: str) -> Any:
     repaired = call_api(
         client=client,
         model=model,
-        messages=[
-            {
-                "role": "system",
-                "content": (
-                    "你是一個 JSON 修復工具。\n"
-                    "使用者會提供一段損壞或格式不正確的 JSON 文字，"
-                    "你必須回傳修復後的合法 JSON，不得包含任何額外文字、說明或 markdown 標記。\n"
-                    "只回傳純 JSON。"
-                ),
-            },
-            {"role": "user", "content": f"請修復以下 JSON：\n\n{raw}"},
-        ],
+        messages=build_repair_messages(raw),
         temperature=0.0,
         max_tokens=max_tokens_for("analyze"),
     )
@@ -225,7 +215,7 @@ def _stream_once(client: OpenAI, params: dict) -> str:
             "輸出達到長度上限而被截斷，結果不完整，已捨棄\n"
             f"  → 目前上限：{limit or '未指定（由 API 決定）'}\n"
             "  → 請在 config.yaml 調高 extract_max_tokens / analyze_max_tokens，"
-            "或調低 max_chunk_chars"
+            "調低 max_chunk_chars，或把 extract_mode 改為 separate"
         )
     if finish_reason == "content_filter":
         raise _OutputRejected("輸出被 API 的內容審查攔截")
@@ -263,7 +253,7 @@ def call_api(
     while True:
         try:
             content = _stream_once(client, params)
-            if thinking_mode is not False:
+            if thinking_mode not in (False, "false"):
                 content = _strip_think_tags(content)
             content = content.strip()
             if not content:
