@@ -5,7 +5,11 @@
 #   兩者都要且都沒完成 → 一次請求同時擷取
 #   只剩其中一項       → 只問那一項
 # 角色與世界書各有獨立的輸出與進度，因此合併與分開擷取可以隨時切換、互相接續。
+#
+# 設定 focus_characters 時，每個 chunk 會緊接著再請求一次，只仔細整理主角。
+# 必須緊接著送出：兩次請求的小說部分完全相同，API 的前綴快取才來得及命中。
 
+import json
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -14,17 +18,20 @@ from typing import Callable
 import core.logger as log
 from core.api_client import (
     make_extract_client, make_analyze_client,
-    call_api, parse_json_response,
+    call_api, parse_json_response, log_usage,
 )
-from core.config import get, load_config, max_tokens_for, require_settings
+from core.config import (
+    focus_groups, get, load_config, max_tokens_for, require_settings,
+)
 from core.errors import StepError
 from core.file_utils import (
-    read_text, write_text, write_json,
+    read_json, read_text, write_text, write_json,
     list_files, ensure_dirs, text_fingerprint,
 )
 from core.progress import ProgressTracker
 from core.prompts import (
-    CHARACTER_FIELDS, EXTRACT_PLACEHOLDERS, build_extract_messages,
+    CHARACTER_FIELDS, CHARACTER_LIST_FIELDS, EXTRACT_PLACEHOLDERS,
+    build_extract_messages, build_focus_messages,
 )
 
 
@@ -58,7 +65,7 @@ def _clean_characters(items: list) -> list[dict]:
         cleaned = {"name": name, "aliases": _string_list(item.get("aliases"))}
         for field in CHARACTER_FIELDS:
             value = item.get(field)
-            if field == "quotes":
+            if field in CHARACTER_LIST_FIELDS:
                 cleaned[field] = _string_list(value)
             elif isinstance(value, list):
                 cleaned[field] = "\n".join(_string_list(value))
@@ -125,6 +132,7 @@ _TARGETS = {
     "characters":    _Target("角色",   "char", "characters", _clean_characters),
     "world_entries": _Target("世界書", "wb",   "worldbook",  _clean_world_entries),
 }
+_FOCUS = _Target("主角", "focus", "focus", _clean_characters)
 
 
 # ============================================================
@@ -138,16 +146,17 @@ def _acceptor(needed: tuple[str, ...]) -> Callable:
     return accept
 
 
-def _extract_chunk(text: str, needed: tuple[str, ...], clients, chunk_name: str) -> dict:
+def _request(messages: list[dict], needed: tuple[str, ...], raw_dirs: list[Path],
+             clients, chunk_name: str) -> dict[str, list]:
     """
-    擷取一個 chunk，回傳 {目標: 清理後的 list}。
-    失敗的目標不會出現在結果中；其餘目標仍可保存，重跑時只補問缺少的。
+    送出一次擷取請求，回傳 {欄位: 尚未清理的 list}。
+    失敗的欄位不會出現在結果中；其餘欄位仍可保存，重跑時只補問缺少的。
     """
     extract_client, analyze_client = clients
     raw = call_api(
         client=extract_client,
         model=get("model"),
-        messages=build_extract_messages(needed, text),
+        messages=messages,
         temperature=0.3,
         max_tokens=max_tokens_for("extract"),
         thinking_mode=get("extract_thinking_mode", "auto"),
@@ -155,8 +164,8 @@ def _extract_chunk(text: str, needed: tuple[str, ...], clients, chunk_name: str)
     if raw is None:
         return {}
 
-    for key in needed:
-        write_text(_TARGETS[key].raw_dir / f"{chunk_name}.txt", raw)
+    for raw_dir in raw_dirs:
+        write_text(raw_dir / f"{chunk_name}.txt", raw)
 
     data = parse_json_response(raw, analyze_client, get("pro_model"), _acceptor(needed))
 
@@ -166,11 +175,58 @@ def _extract_chunk(text: str, needed: tuple[str, ...], clients, chunk_name: str)
     if not isinstance(data, dict):
         return {}
 
-    return {
-        key: _TARGETS[key].clean(data[key])
-        for key in needed
-        if isinstance(data.get(key), list)
-    }
+    return {key: data[key] for key in needed if isinstance(data.get(key), list)}
+
+
+def _save_result(target: _Target, tracker: ProgressTracker, chunk_name: str,
+                 fingerprint: str, text: str, key: str, items: list | None) -> bool:
+    """保存一個目標的結果並更新進度。items 為 None 代表擷取失敗。"""
+    bad_file = target.bad_dir / f"{chunk_name}.txt"
+    if items is None:
+        write_text(bad_file, text)
+        tracker.mark_failed(chunk_name, "擷取失敗，詳見日誌")
+        log.error(f"{chunk_name}：{target.label}資料擷取失敗")
+        return False
+    write_json(
+        target.response_dir / f"{chunk_name}.json",
+        {"chunk": chunk_name, key: items},
+    )
+    tracker.mark_success(chunk_name, fingerprint)
+    bad_file.unlink(missing_ok=True)
+    log.success(f"{chunk_name}：擷取 {len(items)} 筆{target.label}資料")
+    return True
+
+
+# ============================================================
+#  主角重點擷取
+# ============================================================
+
+def _present_groups(groups: list[list[str]], text: str, chunk_name: str) -> list[list[str]]:
+    """找出在這個 chunk 出場的主角：原文出現其名稱，或第一次擷取已認出此人。"""
+    found: set[str] = set()
+    result_file = _TARGETS["characters"].response_dir / f"{chunk_name}.json"
+    if result_file.exists():
+        for char in read_json(result_file).get("characters", []):
+            found.update([char["name"], *char.get("aliases", [])])
+    return [g for g in groups if any(n in text or n in found for n in g)]
+
+
+def _extract_focus(groups: list[list[str]], text: str, clients, chunk_name: str) -> list | None:
+    """仔細擷取指定角色，name 統一成主名。失敗時回傳 None。"""
+    data = _request(
+        build_focus_messages(groups, text), ("characters",),
+        [_FOCUS.raw_dir], clients, chunk_name,
+    )
+    if "characters" not in data:
+        return None
+
+    main_name = {name: g[0] for g in groups for name in g}
+    items = []
+    for char in _clean_characters(data["characters"]):
+        if char["name"] in main_name:  # 模型多寫的其他角色不收
+            char["name"] = main_name[char["name"]]
+            items.append(char)
+    return items
 
 
 # ============================================================
@@ -192,22 +248,32 @@ def run_extraction(*keys: str):
         raise StepError(f"在 {chunk_dir} 中找不到 chunk 檔案，請先執行步驟 01 分割小說")
     fingerprints = {name: text_fingerprint(text) for name, text in chunks.items()}
 
+    groups = focus_groups() if "characters" in keys else []
+    targets = {key: _TARGETS[key] for key in keys}
+    prints  = {key: fingerprints for key in keys}
+    if groups:
+        # 主角名單改變時，主角部分需要重新擷取
+        signature = json.dumps(groups, ensure_ascii=False)
+        targets["focus"] = _FOCUS
+        prints["focus"]  = {
+            name: text_fingerprint(text + signature) for name, text in chunks.items()
+        }
+
     trackers: dict[str, ProgressTracker] = {}
     pending: dict[str, set[str]] = {}
-    for key in keys:
-        target = _TARGETS[key]
+    for key, target in targets.items():
         ensure_dirs(target.response_dir, target.raw_dir, target.bad_dir)
         trackers[key] = ProgressTracker(target.progress_file)
         trackers[key].clean_stale(set(chunks))
-        pending[key] = set(trackers[key].pending_chunks(fingerprints))
+        pending[key] = set(trackers[key].pending_chunks(prints[key]))
 
         # 移除已不存在或內容已變的舊結果，避免混進後續步驟
         for old in list_files(target.response_dir, "*.json"):
             if old.stem in pending[key] or old.stem not in chunks:
                 old.unlink()
 
-    todo = [name for name in chunks if any(name in pending[key] for key in keys)]
-    labels = "＋".join(_TARGETS[key].label for key in keys)
+    todo = [name for name in chunks if any(name in p for p in pending.values())]
+    labels = "＋".join(t.label for t in targets.values())
     log.section(
         f"{labels}資料擷取開始\n"
         f"  總計：{len(chunks)} 個 chunk\n"
@@ -223,30 +289,33 @@ def run_extraction(*keys: str):
     failed: set[str] = set()
 
     for chunk_name in log.progress(todo, desc=f"擷取{labels}資料", unit="chunk"):
-        text    = chunks[chunk_name]
-        needed  = tuple(key for key in keys if chunk_name in pending[key])
-        results = _extract_chunk(text, needed, clients, chunk_name)
+        text   = chunks[chunk_name]
+        needed = tuple(key for key in keys if chunk_name in pending[key])
 
-        for key in needed:
-            target   = _TARGETS[key]
-            bad_file = target.bad_dir / f"{chunk_name}.txt"
-            if key in results:
-                write_json(
-                    target.response_dir / f"{chunk_name}.json",
-                    {"chunk": chunk_name, key: results[key]},
-                )
-                trackers[key].mark_success(chunk_name, fingerprints[chunk_name])
-                bad_file.unlink(missing_ok=True)
-                log.success(f"{chunk_name}：擷取 {len(results[key])} 筆{target.label}資料")
-            else:
-                write_text(bad_file, text)
-                trackers[key].mark_failed(chunk_name, "擷取失敗，詳見日誌")
+        def save(key: str, field: str, items: list | None):
+            if not _save_result(targets[key], trackers[key], chunk_name,
+                                prints[key][chunk_name], text, field, items):
                 failed.add(chunk_name)
-                log.error(f"{chunk_name}：{target.label}資料擷取失敗")
 
-        time.sleep(sleep_interval)
+        if needed:
+            data = _request(
+                build_extract_messages(needed, text), needed,
+                [targets[key].raw_dir for key in needed], clients, chunk_name,
+            )
+            for key in needed:
+                save(key, key, targets[key].clean(data[key]) if key in data else None)
+            time.sleep(sleep_interval)
+
+        if chunk_name in pending.get("focus", ()):
+            present = _present_groups(groups, text, chunk_name)
+            if present:
+                save("focus", "characters", _extract_focus(present, text, clients, chunk_name))
+                time.sleep(sleep_interval)
+            else:
+                save("focus", "characters", [])  # 主角沒有出場，不需要請求
 
     log.section(f"{labels}資料擷取完成")
+    log_usage()
     if failed:
         raise StepError(
             f"{len(failed)} 個 chunk 擷取失敗，結果不完整\n"

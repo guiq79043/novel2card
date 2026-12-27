@@ -4,6 +4,7 @@
 # config.yaml 含有 API key，不納入 git；
 # 第一次執行時會自動從 config.example.yaml 複製一份。
 
+import re
 import shutil
 import yaml
 from pathlib import Path
@@ -81,3 +82,31 @@ def max_tokens_for(role: str) -> int | None:
     """
     value = int(get(f"{role}_max_tokens", 0) or 0)
     return value if value > 0 else None
+
+
+def parse_focus(value) -> list[list[str]]:
+    """
+    解析 focus_characters，回傳 [[主名, 其他名稱...], ...]。
+
+    接受 [["林夜", "夜哥"], ["蘇晴"]]、["林夜/夜哥", "蘇晴"] 或 "林夜/夜哥, 蘇晴"。
+    同一個名稱只歸給最先出現的角色。
+    """
+    if isinstance(value, str):
+        value = re.split(r"[,，、;；\n]", value)
+    groups, used = [], set()
+    for item in value or []:
+        names = re.split(r"[/／]", item) if isinstance(item, str) else item
+        if not isinstance(names, list):
+            names = [names]
+        group = []
+        for name in (str(n or "").strip() for n in names):
+            if name and name not in used:
+                used.add(name)
+                group.append(name)
+        if group:
+            groups.append(group)
+    return groups
+
+
+def focus_groups() -> list[list[str]]:
+    return parse_focus(get("focus_characters"))

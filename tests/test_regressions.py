@@ -56,6 +56,12 @@ class FakeAPI(BaseHTTPRequestHandler):
             for i in range(0, len(first), 50):
                 self._event({"content": first[i:i + 50]}, None)
             self._event({}, second)
+            if body.get("stream_options"):
+                usage = {"id": "x", "object": "chat.completion.chunk", "created": 0, "model": "m",
+                         "choices": [], "usage": {
+                             "prompt_tokens": 100, "completion_tokens": 10, "total_tokens": 110,
+                             "prompt_cache_hit_tokens": 90}}
+                self.wfile.write(f"data: {json.dumps(usage)}\n\n".encode())
             self.wfile.write(b"data: [DONE]\n\n")
         except (BrokenPipeError, ConnectionResetError):
             pass  # 客戶端提前中斷
@@ -82,13 +88,13 @@ def user_text(body):
 class PipelineCase(unittest.TestCase):
     def setUp(self):
         self.server = HTTPServer(("127.0.0.1", 0), FakeAPI)
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(target=self.server.serve_forever, args=(0.01,), daemon=True).start()
         self.dir = tempfile.mkdtemp()
         self.old_cwd = os.getcwd()
         os.chdir(self.dir)
         shutil.copy(ROOT / "config.example.yaml", self.dir)
         FakeAPI.requests = []
-        api._no_temperature.clear()
+        api._unsupported.clear()
         self.sleep, api.time.sleep = api.time.sleep, lambda s: None
         base = f"http://127.0.0.1:{self.server.server_port}/v1"
         self.configure(
@@ -144,6 +150,19 @@ class PipelineCase(unittest.TestCase):
         self.assertEqual(self.call(), "好")
         self.call()
         self.assertEqual(len(FakeAPI.requests), 3)  # 第二次呼叫不再試 temperature
+
+    def test_api_without_usage_support(self):
+        FakeAPI.reply = lambda b: (400, "unknown field stream_options") if "stream_options" in b else ("好", "stop")
+        self.assertEqual(self.call(), "好")
+
+    def test_cache_hits_are_recorded(self):
+        FakeAPI.reply = lambda b: ("好", "stop")
+        api.log_usage()
+        self.call()
+        self.call()
+        self.assertEqual(api._usage, {"input": 200, "cached": 180, "output": 20})
+        api.log_usage()
+        self.assertEqual(api._usage["input"], 0)
 
     def test_json_rescue_keeps_whole_object(self):
         card = {"description": "x", "tags": ["a", "b"]}
@@ -425,6 +444,53 @@ class PipelineCase(unittest.TestCase):
         characters.main()
         saved = read_json("data/responses/characters/chunk_001.json")["characters"]
         self.assertEqual([(c["name"], c["aliases"], c["background"]) for c in saved], [("林夜", ["夜哥"], "")])
+
+    # ---------- 主角重點擷取 ----------
+
+    def test_focus_names_formats(self):
+        expected = [["林夜", "夜哥"], ["蘇晴"]]
+        for value in ([["林夜", "夜哥"], ["蘇晴"]], ["林夜/夜哥", "蘇晴"], "林夜/夜哥, 蘇晴",
+                      [["林夜", "夜哥"], ["蘇晴", "夜哥"]]):
+            self.assertEqual(config.parse_focus(value), expected)
+        self.assertEqual(config.parse_focus(None), [])
+
+    def test_focus_extraction(self):
+        self.configure(max_chunk_chars=30, minor_role_threshold=2)
+        self.write_and_split(f"第1章\n夜哥來了{'字' * 20}\n第2章\n沒有主角{'字' * 20}\n")
+
+        def reply(b):
+            text = user_text(b)
+            if "請仔細整理" in text:
+                return ok({"characters": [
+                    {"name": "夜哥", "aliases": ["小夜"], "moments": ["被道謝 → 別過頭"]}, {"name": "路人"}]})
+            if "<角色清單>" in text:  # 模型誤把兩個主角當成同一人，並改用別的主名
+                return ok([{"canonical": "黑衣人", "aliases": ["林夜", "蘇晴"]}])
+            if "夜哥來了" in text:
+                return ok({"characters": [{"name": n, "aliases": ["阿夜"] if n == "夜哥" else []}
+                                          for n in ("夜哥", "蘇晴", "黑衣人")]})
+            return ok({"characters": []})
+        FakeAPI.reply = reply
+
+        characters.main()
+        self.assertEqual(len(FakeAPI.requests), 2)
+        # 事後才加上主角：只補主角的部分，沒出場的 chunk 不請求
+        self.configure(focus_characters=[["林夜", "夜哥"], ["蘇晴"]])
+        characters.main()
+        self.assertEqual(len(FakeAPI.requests), 3)
+        first, focus = FakeAPI.requests[0], FakeAPI.requests[2]
+        self.assertEqual(first["messages"][0], focus["messages"][0])
+        self.assertEqual(*[user_text(b).split("</小說>")[0] for b in (first, focus)])
+        characters.main()
+        self.assertEqual(len(FakeAPI.requests), 3)
+
+        merge.main()
+        # 主角只出現一次也不會被當成次要角色
+        self.assertEqual(set(read_json("data/roles_json/character_stats.json")), {"林夜", "蘇晴"})
+        entries = read_json("data/roles_json/林夜.json")
+        focused = [e for e in entries if e.get("moments")]
+        self.assertEqual(len(focused), 1)
+        self.assertEqual(focused[0]["aliases"], ["小夜", "阿夜", "夜哥"])
+        self.assertNotIn("夜哥", [e["原始名字"] for e in entries])  # 已被重點擷取取代
 
     def test_flow_follows_extract_mode(self):
         import run_all

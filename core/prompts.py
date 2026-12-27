@@ -48,11 +48,15 @@ WORLDBOOK_CUSTOM_1 = """
 CHARACTER_FIELDS = {
     "appearance":     "外貌",
     "personality":    "性格",
+    "moments":        "具體片段",
     "speech_pattern": "說話方式",
     "quotes":         "原文台詞",
     "relationships":  "人際關係",
     "background":     "背景經歷",
 }
+
+# 內容是陣列的欄位，其餘都是字串
+CHARACTER_LIST_FIELDS = {"moments", "quotes"}
 
 _JSON_RULES = """\
 只輸出 JSON，不要加任何說明。字串裡的引號一律用「」，換行寫成 \\n。"""
@@ -105,7 +109,8 @@ _CHARACTER_RULES = """\
 - name 寫本名。沒有本名才寫稱謂
 - 主角自稱「我」時，name 寫主角的姓名；不知道姓名就寫「敘事者」
 - 身體互換或變身時，靈魂是誰就算誰，並在 appearance 寫明現在的身體
-- aliases 不要寫「他」「哥哥」「師父」這種誰都能用的稱呼"""
+- aliases 不要寫「他」「哥哥」「師父」這種誰都能用的稱呼
+- moments 寫最能看出個性的片段，要有具體的動作或反應，不要只寫心情"""
 
 _WORLD_RULES = """\
 世界觀（world_entries）：
@@ -116,20 +121,21 @@ _WORLD_RULES = """\
 # 每種詳細程度的（角色範圍, 世界觀範圍）
 _EXTRACT_SCOPE = {
     "minimal": (
-        "只寫主要角色。每個欄位一句話，quotes 寫 1 句",
+        "只寫主要角色。每個欄位一句話，moments 和 quotes 各寫 1 個",
         "只寫最核心的設定。content 寫 1～2 句",
     ),
     "standard": (
-        "寫所有有名字、有台詞或行動的角色。每個欄位寫重點，quotes 寫 1～3 句",
+        "寫所有有名字、有台詞或行動的角色。"
+        "主要角色寫詳細，moments 和 quotes 各寫 2～4 個；配角簡單寫",
         "寫重要的設定。content 寫 2～4 句",
     ),
     "detailed": (
-        "寫所有有名字的角色，包含配角。保留細節，quotes 寫 3～5 句",
+        "寫所有有名字的角色，包含配角。保留細節，moments 和 quotes 各寫 3～5 個",
         "寫所有設定，保留細節",
     ),
     "single": (
         "這是完整的小說，寫所有有名字的角色，並寫出角色從開頭到結尾的變化。"
-        "主要角色越詳細越好，quotes 寫 6～8 句；配角簡單寫",
+        "主要角色越詳細越好，moments 和 quotes 各寫 6～8 個；配角簡單寫",
         "這是完整的小說，寫所有設定，越詳細越好。同一個設定只寫一筆",
     ),
     "custom_1": EXTRACT_CUSTOM_1,
@@ -141,11 +147,12 @@ _CHARACTER_SCHEMA = """\
     {
       "name": "本名",
       "aliases": ["綽號", "稱號"],
-      "appearance": "外貌、服裝、習慣動作",
-      "personality": "性格，以及表現出這種性格的行為",
-      "speech_pattern": "語氣、口頭禪、自稱",
+      "appearance": "外貌、服裝、神態、小動作",
+      "personality": "是什麼樣的人，在意什麼、討厭什麼，對不同人的態度有什麼不同",
+      "moments": ["發生什麼事 → 這個角色怎麼做、怎麼說"],
+      "speech_pattern": "語氣、口頭禪、怎麼稱呼自己和別人",
       "quotes": ["這個角色說過的原文台詞，一字不改"],
-      "relationships": "和其他角色的關係，寫出對方名字",
+      "relationships": "和誰是什麼關係、怎麼看待對方",
       "background": "身份、能力、經歷、目標"
     }
   ]"""
@@ -205,6 +212,32 @@ def build_extract_messages(targets: tuple[str, ...], text: str) -> list[dict]:
         + "\n\n".join(rules)
         + f"\n\n{_JSON_RULES}沒有內容時填 []。\n\n"
         "格式：\n{\n" + ",\n".join(schemas) + "\n}"
+    )
+    return _messages(_system(_EXTRACT_SYSTEM), user)
+
+
+def build_focus_messages(groups: list[list[str]], text: str) -> list[dict]:
+    """
+    針對指定角色再仔細擷取一次。groups 為 [[主名, 其他名稱...], ...]。
+
+    system 與小說部分必須和 build_extract_messages 完全相同，
+    這樣緊接在第一次擷取之後送出時，小說部分可以命中 API 的前綴快取。
+    """
+    listing = "\n".join(
+        f"- {names[0]}" + (f"（也叫：{'、'.join(names[1:])}）" if names[1:] else "")
+        for names in groups
+    )
+    user = (
+        f"<小說>\n{text}\n</小說>\n\n"
+        f"請仔細整理以上小說中的這些角色，其他人都不要寫：\n{listing}\n\n"
+        "角色（characters）：\n"
+        "- 每人只寫一筆，name 照上面列出的寫，沒有出場的不用寫\n"
+        "- 身體互換或變身時，靈魂是誰就算誰，並在 appearance 寫明現在的身體\n"
+        "- 越詳細越好，小習慣、小動作、情緒變化都要寫\n"
+        "- moments 寫 4～8 個最能看出個性的片段，要有具體的動作或反應，不要只寫心情\n"
+        "- quotes 寫 4～8 句，選語氣和情緒不同的台詞\n\n"
+        f"{_JSON_RULES}沒有內容時填 []。\n\n"
+        "格式：\n{\n" + _CHARACTER_SCHEMA + "\n}"
     )
     return _messages(_system(_EXTRACT_SYSTEM), user)
 
@@ -277,19 +310,19 @@ _CARD_RULES = """\
 - 用 {{char}} 代表角色，用 {{user}} 代表使用者
 - 身份、關係、能力、經歷只能用資料裡有的，不要編造
 - 資料依故事先後排列，前後不同時以後面的為準
-- 寫具體的行為，少用空泛的形容詞
+- 性格要從「具體片段」看出來，並把最有代表性的反應寫進 personality，少用空泛的形容詞
 - 不要提到「小說」「原文」「資料」
 - 使用和資料相同的語言與字形"""
 
 _CARD_STYLES = {
     "default": """\
-- description 約 300～500 字
-- personality 約 150～300 字，一行寫一項
+- description 約 400～700 字
+- personality 約 250～450 字，一行寫一項
 - first_mes 約 150～300 字
 - mes_example 寫 2 段對話""",
     "immersive": """\
-- description 約 500～900 字，寫得有畫面感
-- personality 約 300～500 字，寫出角色矛盾的一面
+- description 約 600～1000 字，寫得有畫面感
+- personality 約 400～700 字，寫出角色矛盾的一面
 - first_mes 約 300～500 字，描寫環境與氣氛
 - mes_example 寫 3 段情緒不同的對話""",
     "concise": """\

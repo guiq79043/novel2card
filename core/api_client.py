@@ -150,8 +150,44 @@ _LOOP_CHECK_STEP = 1000
 # 這些錯誤重試也不會成功（請求格式、金鑰、權限、模型名稱）
 _FATAL_STATUS = {400, 401, 403, 404, 422}
 
-# 已知不接受 temperature 的模型（執行期間偵測到後記住）
-_no_temperature: set[str] = set()
+# 可有可無的參數：API 不接受時拿掉重送，並記住 (模型, 參數) 之後不再嘗試
+_OPTIONAL_PARAMS = ("temperature", "stream_options")
+_unsupported: set[tuple[str, str]] = set()
+
+# 累計 token 用量，由 log_usage() 輸出並歸零
+_usage = {"input": 0, "cached": 0, "output": 0}
+
+
+def _record_usage(usage):
+    """累計用量。快取命中數的欄位各家不同：DeepSeek 有專屬欄位，其餘多沿用 OpenAI 格式。"""
+    cached = getattr(usage, "prompt_cache_hit_tokens", None)
+    if cached is None:
+        details = getattr(usage, "prompt_tokens_details", None)
+        cached = getattr(details, "cached_tokens", None)
+    counts = {
+        "input":  usage.prompt_tokens or 0,
+        "cached": cached or 0,
+        "output": usage.completion_tokens or 0,
+    }
+    for key, value in counts.items():
+        _usage[key] += value
+    log.debug(f"用量：{_format_usage(counts)}")
+
+
+def _format_usage(counts: dict) -> str:
+    rate = counts["cached"] / counts["input"] if counts["input"] else 0
+    return (
+        f"輸入 {counts['input']:,} tokens"
+        f"（快取命中 {counts['cached']:,}，{rate:.0%}）｜輸出 {counts['output']:,} tokens"
+    )
+
+
+def log_usage():
+    """輸出累計用量並歸零。API 沒有回報用量時不輸出。"""
+    if _usage["input"]:
+        log.info(f"本次用量：{_format_usage(_usage)}")
+    for key in _usage:
+        _usage[key] = 0
 
 
 class _OutputRejected(Exception):
@@ -193,9 +229,11 @@ def _stream_once(client: OpenAI, params: dict) -> str:
     """
     content, reasoning = _LoopGuard(), _LoopGuard()
     finish_reason = None
+    usage = None
 
     with client.chat.completions.create(stream=True, **params) as stream:
         for chunk in stream:
+            usage = getattr(chunk, "usage", None) or usage
             if not chunk.choices:
                 continue
             choice = chunk.choices[0]
@@ -208,6 +246,9 @@ def _stream_once(client: OpenAI, params: dict) -> str:
                     content.add(choice.delta.content)
             if choice.finish_reason:
                 finish_reason = choice.finish_reason
+
+    if usage is not None:
+        _record_usage(usage)
 
     if finish_reason == "length":
         limit = params.get("max_tokens")
@@ -243,9 +284,14 @@ def call_api(
     回傳純文字內容，失敗時回傳 None。
     """
     retry_limit = max(1, int(get("retry_limit", 3)))
-    params = dict(model=model, messages=messages, timeout=timeout)
-    if model not in _no_temperature:
-        params["temperature"] = temperature
+    params = dict(
+        model=model, messages=messages, timeout=timeout,
+        temperature=temperature,
+        stream_options={"include_usage": True},  # 回報 token 用量與快取命中
+    )
+    for name in _OPTIONAL_PARAMS:
+        if (model, name) in _unsupported:
+            del params[name]
     if max_tokens:
         params["max_tokens"] = max_tokens
 
@@ -268,11 +314,14 @@ def call_api(
             err_str = str(e)
             status = e.status_code if isinstance(e, APIStatusError) else None
 
-            # 部分模型（如 Claude 4.7 以後）不接受 temperature，拿掉後立即重送
-            if status == 400 and "temperature" in err_str and "temperature" in params:
-                log.info(f"{model} 不接受 temperature 參數，改用模型預設值")
-                _no_temperature.add(model)
-                del params["temperature"]
+            # 例如 Claude 4.7 以後的模型不接受 temperature，拿掉後立即重送
+            rejected = next(
+                (n for n in _OPTIONAL_PARAMS if n in params and n in err_str), None
+            )
+            if status in (400, 422) and rejected:
+                log.info(f"{model} 不接受 {rejected} 參數，已略過")
+                _unsupported.add((model, rejected))
+                del params[rejected]
                 continue
 
             if status in _FATAL_STATUS:

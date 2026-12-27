@@ -16,7 +16,7 @@ from collections import defaultdict
 from pathlib import Path
 
 from core.aliases import build_alias_map
-from core.config import get, load_config
+from core.config import focus_groups, get, load_config
 from core.errors import StepError
 from core.file_utils import (
     read_json, write_json, list_files,
@@ -68,6 +68,53 @@ def collect_all_characters(char_response_dir: Path) -> dict[str, list]:
     return dict(raw)
 
 
+def apply_focus(
+    raw: dict[str, list],
+    groups: list[list[str]],
+    focus_dir: Path,
+) -> dict[str, list]:
+    """
+    套用 focus_characters：
+    - 使用者列出的名稱直接歸到主名，不需要模型判斷
+    - 有主角重點擷取結果的 chunk，用它取代第一次擷取的同一角色
+    """
+    raw = merge_by_alias(raw, {name: g[0] for g in groups for name in g})
+    mains = {g[0] for g in groups}
+
+    for rf in list_files(focus_dir, "*.json"):
+        data  = read_json(rf)
+        chunk = data["chunk"]
+        for char in data["characters"]:
+            main = char["name"]
+            if main not in mains:  # 名單已改但還沒重新擷取
+                continue
+            entries = raw.get(main, [])
+            replaced = [e for e in entries if e["來源"] == chunk]
+            aliases = [a for e in (char, *replaced) for a in e.get("aliases") or []]
+            entry = {**char, "aliases": list(dict.fromkeys(aliases)), "來源": chunk}
+            raw[main] = _story_order([e for e in entries if e["來源"] != chunk] + [entry])
+    return raw
+
+
+def keep_focus_names(alias_map: dict[str, str], groups: list[list[str]]):
+    """
+    模型判斷之後，確保主角使用指定的主名，且不同的主角沒有被合併在一起。
+    """
+    claimed: set[str] = set()
+    for main in (g[0] for g in groups):
+        if main not in alias_map:
+            continue
+        root = alias_map[main]
+        if root in claimed:
+            log.warning(f"模型把「{main}」和「{root}」判斷為同一人，依設定維持分開")
+            alias_map[main] = main
+        else:
+            for name, r in alias_map.items():
+                if r == root:
+                    alias_map[name] = main
+        claimed.add(main)
+
+
 # ============================================================
 #  第二步：別名合併（模型判斷）
 # ============================================================
@@ -98,6 +145,15 @@ def build_profiles(raw: dict[str, list]) -> dict[str, dict]:
 #  第三步：依別名表合併角色資料
 # ============================================================
 
+# 代表第一人稱敘事者，不是真正的別稱
+_NARRATOR_NAMES = ("我", "敘事者")
+
+
+def _story_order(entries: list[dict]) -> list[dict]:
+    """依章節順序排列，生成角色卡時才能判斷角色的前後變化。"""
+    return sorted(entries, key=lambda e: (len(e.get("來源", "")), e.get("來源", "")))
+
+
 def merge_by_alias(
     raw: dict[str, list],
     alias_map: dict[str, str],
@@ -112,14 +168,17 @@ def merge_by_alias(
         canonical = alias_map.get(name, name)
         merged[canonical].extend(entries)
 
-    for canonical, entries in merged.items():
-        # 不同稱呼的條目交錯排回章節順序，生成角色卡時才能判斷角色的前後變化
-        entries.sort(key=lambda e: (len(e.get("來源", "")), e.get("來源", "")))
+    for canonical in merged:
+        merged[canonical] = _story_order(merged[canonical])
         # 在每個條目中記錄原始名字（方便追蹤）
-        for entry in entries:
+        for entry in merged[canonical]:
             if "原始名字" not in entry:
                 entry["原始名字"] = entry.get("name", canonical)
             entry["標準化名字"] = canonical
+            # 被合併掉的名字也是別稱，角色卡需要知道
+            name, aliases = entry["原始名字"], entry.setdefault("aliases", [])
+            if name not in (canonical, *aliases, *_NARRATOR_NAMES):
+                aliases.append(name)
 
     return dict(merged)
 
@@ -131,6 +190,7 @@ def merge_by_alias(
 def split_minor_roles(
     raw: dict[str, list],
     threshold: int,
+    always_major: set[str] = frozenset(),
 ) -> tuple[dict[str, list], dict[str, list]]:
     """
     依出現次數（條目總數）將角色分為主要和次要。
@@ -143,7 +203,7 @@ def split_minor_roles(
     major = {}
     minor = {}
     for name, entries in raw.items():
-        if len(entries) >= threshold:
+        if len(entries) >= threshold or name in always_major:
             major[name] = entries
         else:
             minor[name] = entries
@@ -183,6 +243,15 @@ def main():
     if not raw:
         raise StepError("沒有找到任何角色資料，請確認步驟 02a 已成功執行")
 
+    groups = focus_groups()
+    if groups:
+        raw = apply_focus(
+            raw, groups, Path(get("focus_response_dir", "data/responses/focus"))
+        )
+        for g in groups:
+            if g[0] not in raw:
+                log.warning(f"focus_characters 的「{g[0]}」沒有任何資料，請確認名稱是否正確")
+
     log.success(f"收集完成：{len(raw)} 個不同名字")
 
     # ── 第二步：別名合併 ───────────────────────────────────
@@ -192,6 +261,7 @@ def main():
 
     if alias_merge:
         alias_map, _ = build_alias_map(names, build_profiles(raw), build_alias_messages)
+        keep_focus_names(alias_map, groups)
         merged = merge_by_alias(raw, alias_map)
 
         # 統計合併結果
@@ -211,7 +281,7 @@ def main():
         # 只有一個 chunk 時每個角色都只會出現一次，門檻沒有意義
         log.info("全文只有一個 chunk，不篩選次要角色")
         threshold = 0
-    major, minor = split_minor_roles(merged, threshold)
+    major, minor = split_minor_roles(merged, threshold, {g[0] for g in groups})
     log.info(f"主要角色：{len(major)} 個｜次要角色：{len(minor)} 個")
 
     # ── 第四步：輸出 ───────────────────────────────────────

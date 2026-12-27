@@ -552,6 +552,13 @@ def run_setup():
     print()
     print(cyan("  [6/8] 角色合併設定"))
 
+    from core.config import parse_focus
+    print(dim("  主角會另外仔細擷取一次，描寫更細膩；代價是每段多一次請求（小說部分通常可命中快取）"))
+    print(dim("  同一人的不同名稱用 / 分隔，不同角色用逗號分隔，例如：林夜/夜哥/血姬, 蘇晴"))
+    print(dim("  主角以第一人稱「我」敘述時，可以把「我」也加進去，例如：林夜/我"))
+    cfg["focus_characters"] = parse_focus(_ask_input("主角名稱（留空 = 不使用）", ""))
+    print()
+
     cfg["alias_merge"] = _ask_bool("啟用別名自動合併（讓模型判斷哪些名字是同一個角色）", True)
     if cfg["alias_merge"]:
         cfg["alias_merge_model"] = _ask_choice(
@@ -638,6 +645,7 @@ def run_setup():
         ("角色卡模板",       cfg["card_template"]),
         ("開場白風格",       "、".join(_GREETING_STYLE_DESC[k] for k in cfg["greeting_styles"])),
         ("世界書模板",       cfg["worldbook_template"]),
+        ("主角重點擷取",     "、".join("/".join(g) for g in cfg["focus_characters"]) or "（無）"),
         ("別名合併",         "開啟" if cfg["alias_merge"] else "關閉"),
         ("次要角色門檻",      str(cfg["minor_role_threshold"])),
         ("世界書類型",       "全部" if not cfg["worldbook_type_whitelist"] else "、".join(cfg["worldbook_type_whitelist"])),

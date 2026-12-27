@@ -108,6 +108,21 @@ global_hint:  ""
 extract_mode: "combined"
 
 
+# 主角重點擷取：列出的角色會緊接著再擷取一次，描寫更細膩（留空 = 不使用）
+#   每個角色一行，第一個是主名，後面是同一人的其他名稱：
+#
+#   focus_characters:
+#     - ["林夜", "夜哥", "血姬"]
+#     - ["蘇晴"]
+#
+# - 列在同一行的名稱會直接視為同一人；不同行的角色一定不會被合併
+# - 主角以第一人稱「我」敘述時，可以把「我」也加進去：["林夜", "我"]
+# - 主角有出場的段落才會多一次請求；多個主角合在同一次。小說部分與前一次請求相同，
+#   支援前綴快取的 API（如 DeepSeek）通常能命中，擷取結束時會顯示命中率
+# - 可以事後再加：已完成的一般擷取不會重跑，只會補上主角的部分
+focus_characters: []
+
+
 # ===== 模板選擇 =====
 
 # 擷取模板（控制從小說中提取多少資訊）：
@@ -235,6 +250,12 @@ char_response_dir:   "data/responses/characters"
 char_raw_dir:        "data/raw_responses/characters"
 char_bad_dir:        "data/bad_chunks/characters"
 char_progress_file:  "data/progress_characters.json"
+
+# 主角重點擷取的輸出路徑
+focus_response_dir:  "data/responses/focus"
+focus_raw_dir:       "data/raw_responses/focus"
+focus_bad_dir:       "data/bad_chunks/focus"
+focus_progress_file: "data/progress_focus.json"
 
 # 世界書擷取（02b）的輸出路徑
 wb_response_dir:     "data/responses/worldbook"
