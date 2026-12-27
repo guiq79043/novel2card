@@ -45,7 +45,7 @@ WORLDBOOK_CUSTOM_1 = """
 # 文筆要求：套用在開場白與對話範例，用來避開常見的 AI 腔，可自行增減。
 # 不宜太長：較弱的模型看到越多禁用的寫法，反而越容易寫出來。
 WRITING_RULES = """\
-- 動作接著動作、台詞接著台詞，不要用「頭也不抬」「抬眼」「頓了頓」「過了一會」來拖節奏
+- 不要用「頭也不抬」「抬眼」「頓了頓」「過了一會」來拖節奏
 - 不要形容聲音和語氣，例如「聲音很輕」「語氣平淡」，讓台詞自己表現
 - 不要用「輕輕」「微微」「彷彿」「一絲」
 - 不要寫「不急不緩」這種「不…不…」的句子，也不要寫「不是…而是…」
@@ -425,6 +425,8 @@ GREETING_STYLES = {
 }
 
 _GREETING_RULES = """\
+- 只挑一兩個最能表現角色的動作，不要把手上的動作一個接一個列出來
+- 結尾不要用「是要…，還是要…？」這種選擇題
 - 不要用天氣或風景開頭
 - 場景和動作直接敘述，台詞用「」
 - 只寫 {{char}} 的言行，不要替 {{user}} 說話或行動
@@ -454,7 +456,7 @@ _SPARSE_SUMMARY = 1200
 
 def _greeting_length() -> str:
     length = _GREETING_LENGTH.get(get("card_template", "default"))
-    return f"- 長度 {length}，至少寫 3 個連續的動作或細節\n" if length else ""
+    return f"- 長度 {length}，寫出角色此刻在意什麼、為什麼在這裡\n" if length else ""
 
 
 def build_card_messages(

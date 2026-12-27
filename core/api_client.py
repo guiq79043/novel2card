@@ -66,6 +66,7 @@ def _rescue_json_model(raw: str, client: ChatClient, model: str) -> Any:
         messages=build_repair_messages(raw),
         temperature=0.0,
         max_tokens=max_tokens_for("analyze"),
+        thinking_mode=get("analyze_thinking_mode", "auto"),
     )
     if repaired is None:
         return None
