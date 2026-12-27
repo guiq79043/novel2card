@@ -16,7 +16,10 @@
 
 import json
 
+import re
+
 from core.config import get
+from core.language import language_rule
 from core.errors import StepError
 
 
@@ -42,9 +45,11 @@ WORLDBOOK_CUSTOM_1 = """
 # 文筆要求：套用在開場白與對話範例，用來避開常見的 AI 腔，可自行增減。
 # 不宜太長：較弱的模型看到越多禁用的寫法，反而越容易寫出來。
 WRITING_RULES = """\
-- 敘述不要用破折號「——」
-- 不要寫「不急不緩」「不輕不重」這種「不…不…」的句子
-- 不要寫「聲音很輕」這種形容聲音的套話，直接寫角色做了什麼、說了什麼"""
+- 動作接著動作、台詞接著台詞，不要用「頭也不抬」「抬眼」「頓了頓」「過了一會」來拖節奏
+- 不要形容聲音和語氣，例如「聲音很輕」「語氣平淡」，讓台詞自己表現
+- 不要用「輕輕」「微微」「彷彿」「一絲」
+- 不要寫「不急不緩」這種「不…不…」的句子，也不要寫「不是…而是…」
+- 敘述不要用破折號「——」"""
 
 
 # ============================================================
@@ -107,8 +112,13 @@ def _select(setting: str, default: str, templates: dict) -> str:
 
 _EXTRACT_SYSTEM = """\
 你負責從小說中整理資料。
-只寫小說裡有的內容，不要編造。沒有資訊的欄位留空。
-使用和小說相同的語言與字形，名稱照抄原文。"""
+只寫小說裡有的內容，不要編造。沒有資訊的欄位留空，不要寫「未提及」「沒有描寫」。
+名稱照抄原文。"""
+
+
+def _extract_system(text: str) -> str:
+    """同一段小說的每次擷取都會得到相同的 system，不影響前綴快取。"""
+    return _system(f"{_EXTRACT_SYSTEM}\n{language_rule(text).removeprefix('- ')}。")
 
 _CHARACTER_RULES = """\
 角色（characters）：
@@ -117,7 +127,7 @@ _CHARACTER_RULES = """\
 - 主角自稱「我」時，name 寫主角的姓名；不知道姓名就寫「敘事者」
 - 身體互換或變身時，靈魂是誰就算誰，並在 appearance 寫明現在的身體
 - 被催眠、附身、失憶或偽裝時的表現不是本性，不要寫進 personality。寫進 moments 和 quotes 時要註明，例如「（被催眠時）」
-- aliases 不要寫「他」「哥哥」「師父」這種誰都能用的稱呼
+- aliases 不要寫「他」「哥哥」「師父」「老闆」這種誰都能用的稱呼
 - moments 寫最能看出個性的片段，要有具體的動作或反應，不要只寫心情"""
 
 _WORLD_RULES = """\
@@ -181,7 +191,7 @@ _CHANGES_SCHEMA = """\
   "characters": [
     {
       "name": "本名",
-      "changes": ["原因 → 從什麼樣變成什麼樣"]
+      "changes": ["中毒 → 雙眼失明", "解毒 → 恢復視力，但開始怕黑", "被對方所救 → 從懷疑變成信任"]
     }
   ]
 }"""
@@ -232,7 +242,7 @@ def build_extract_messages(targets: tuple[str, ...], text: str) -> list[dict]:
         + f"\n\n{_JSON_RULES}沒有內容時填 []。\n\n"
         "格式：\n{\n" + ",\n".join(schemas) + "\n}"
     )
-    return _messages(_system(_EXTRACT_SYSTEM), user)
+    return _messages(_extract_system(text), user)
 
 
 def _group_listing(groups: list[list[str]]) -> str:
@@ -258,14 +268,14 @@ def build_changes_messages(groups: list[list[str]], text: str) -> list[dict]:
         f"{task}\n\n"
         "變化（changes）：\n"
         f"- {name_rule}\n"
-        "- 心態、關係、身體、身份、能力、記憶的變化都要寫，被催眠、附身或偽裝也要寫\n"
-        "- 恢復或解除時也要寫，並寫清楚恢復了什麼\n"
-        "- 依發生的先後排列，一個變化寫一句\n"
-        "- 一時的情緒不用寫。沒有變化的角色不用寫\n\n"
+        "- 只寫會影響角色之後的變化，分成這幾種：身體、記憶、能力、身份、和某人的關係、對事情的看法、被控制或偽裝\n"
+        "- 開始和結束都要寫。例如受傷和痊癒、被催眠和催眠解除，各寫一句\n"
+        "- 動作、對話、習慣、日常小事不是變化，不要寫。每人最多 5 句，只挑最重要的\n"
+        "- 依發生的先後排列，每句 40 字以內\n\n"
         f"{_JSON_RULES}沒有內容時填 []。\n\n"
         f"格式：\n{_CHANGES_SCHEMA}"
     )
-    return _messages(_system(_EXTRACT_SYSTEM), user)
+    return _messages(_extract_system(text), user)
 
 
 def build_focus_messages(groups: list[list[str]], text: str) -> list[dict]:
@@ -289,7 +299,7 @@ def build_focus_messages(groups: list[list[str]], text: str) -> list[dict]:
         f"{_JSON_RULES}沒有內容時填 []。\n\n"
         "格式：\n{\n" + _CHARACTER_SCHEMA + "\n}"
     )
-    return _messages(_system(_EXTRACT_SYSTEM), user)
+    return _messages(_extract_system(text), user)
 
 
 # ============================================================
@@ -361,31 +371,32 @@ _CARD_RULES = """\
 - 身份、關係、能力、經歷只能用資料裡有的，不要編造
 - 資料依故事先後排列，前後不同時以後面的為準
 - 性格要從「具體片段」看出來，並把最有代表性的反應寫進 personality，少用空泛的形容詞
-- 不要提到「小說」「原文」「資料」
-- 使用和資料相同的語言與字形"""
+- {{user}} 是新登場的陌生人，不是資料裡的任何角色。不要設定 {{user}} 的身份、外貌、傷勢，也不要寫 {{user}} 的動作
+- 不要提到「小說」「原文」「資料」，沒有的資訊直接略過，不要寫「未描述」"""
 
 # 有「狀態變化」資料時才附上
 _CHANGES_RULES = """\
 - 外貌、性格、能力寫「狀態變化」最後的樣子
 - 重要的轉變寫進 description，說明原因和留下的影響
-- 已經解除的催眠、附身、失憶、偽裝只當成經歷，不要當成性格
+- 已經解除的催眠、附身、失憶、偽裝只當成經歷寫進 description。personality 只寫現在的樣子，不要寫被控制時的言行
 - 還沒解除的，原本的樣子和現在的表現都要寫"""
 
+# 開場白長度，主要開場白與替代開場白共用
+_GREETING_LENGTH = {"default": "150～300 字", "immersive": "300～500 字", "concise": "60～120 字"}
+
+# 模型容易寫得太短，因此明確寫出「至少」
 _CARD_STYLES = {
     "default": """\
-- description 約 400～700 字
-- personality 約 250～450 字，一行寫一項
-- first_mes 約 150～300 字
+- description 至少 400 字，最多 700 字
+- personality 至少 250 字，最多 450 字，一行寫一項
 - mes_example 寫 2 段，{{char}} 每次回應約 80～150 字""",
     "immersive": """\
-- description 約 600～1000 字，寫得有畫面感
-- personality 約 400～700 字，寫出角色矛盾的一面
-- first_mes 約 300～500 字，描寫環境與氣氛
+- description 至少 600 字，最多 1000 字，寫得有畫面感
+- personality 至少 400 字，最多 700 字，寫出角色矛盾的一面
 - mes_example 寫 5 段，{{char}} 每次回應約 150～250 字""",
     "concise": """\
 - description 約 120～200 字
 - personality 約 60～100 字，寫 3～5 個特質
-- first_mes 約 60～120 字
 - mes_example 寫 2 段，{{char}} 每次回應約 40～80 字""",
     "custom_1": CARD_CUSTOM_1,
     "custom_2": CARD_CUSTOM_2,
@@ -405,7 +416,7 @@ _CARD_SCHEMA = """\
 
 # 開場白風格：設定鍵 → 給模型的說明。設定中填其他文字則直接當作說明使用
 GREETING_STYLES = {
-    "scene":    "先描寫場景和角色的動作，再讓角色開口",
+    "scene":    "第一句就寫角色正在做的事，順帶交代場景，再讓角色開口",
     "dialogue": "以角色的台詞為主，動作描寫只用一兩句帶過",
     "daily":    "輕鬆的日常場景，角色正在做平常會做的事",
     "conflict": "從緊張或衝突的場面開始，一開頭就有事發生",
@@ -414,6 +425,7 @@ GREETING_STYLES = {
 }
 
 _GREETING_RULES = """\
+- 不要用天氣或風景開頭
 - 場景和動作直接敘述，台詞用「」
 - 只寫 {{char}} 的言行，不要替 {{user}} 說話或行動
 - 結尾要讓 {{user}} 有話可接"""
@@ -423,7 +435,8 @@ _EXAMPLE_RULES = """\
 - 每一段都用 <START> 開頭，各段的情境和情緒要不同
 - {{user}} 只說一兩句，{{char}} 的台詞用「」
 - 第一段動作和台詞並重，第二段以台詞為主，之後輪流。以台詞為主的可以短一點，不要硬湊描寫
-- 台詞優先直接用「原文台詞」裡的句子，不夠再模仿語氣補寫。括號裡是當時的情況，不要抄進去"""
+- 寫 {{char}} 和 {{user}} 之間的新對話，不要重演資料裡發生過的事
+- {{char}} 的用詞、句子長短、口頭禪要和「原文台詞」一樣"""
 
 
 def greeting_styles() -> list[str]:
@@ -435,18 +448,31 @@ def greeting_styles() -> list[str]:
     return [GREETING_STYLES.get(s, s) for s in styles] or [GREETING_STYLES["scene"]]
 
 
+# 角色資料少於這個字數時，不要求最低字數，否則模型會自己編設定來湊
+_SPARSE_SUMMARY = 1200
+
+
+def _greeting_length() -> str:
+    length = _GREETING_LENGTH.get(get("card_template", "default"))
+    return f"- 長度 {length}，至少寫 3 個連續的動作或細節\n" if length else ""
+
+
 def build_card_messages(
-    character_name: str, summary: str, has_changes: bool = False,
+    character_name: str, summary: str, has_changes: bool = False, source: str = "",
 ) -> list[dict]:
+    """source：不含繁體欄位標題的原始資料，用來判斷字形"""
     changes = f"角色的變化：\n{_CHANGES_RULES}\n\n" if has_changes else ""
     style = _select("card_template", "default", _CARD_STYLES).strip()
+    if len(summary) < _SPARSE_SUMMARY:
+        style = re.sub(r"至少 \d+ 字，最多", "最多", style)
+        style += "\n- 這個角色的資料很少，description 和 personality 有多少寫多少，寫短沒關係"
     user = (
         f"<角色資料>\n{summary}\n</角色資料>\n\n"
         f"請為「{character_name}」製作角色卡。\n\n"
-        f"規則：\n{_CARD_RULES}\n\n"
+        f"規則：\n{_CARD_RULES}\n{language_rule(source or summary)}\n\n"
         f"{changes}"
         f"篇幅：\n{style}\n\n"
-        f"開場白 first_mes：\n- 風格：{greeting_styles()[0]}\n{_GREETING_RULES}\n\n"
+        f"開場白 first_mes：\n- 風格：{greeting_styles()[0]}\n{_greeting_length()}{_GREETING_RULES}\n\n"
         f"對話範例 mes_example：\n{_EXAMPLE_RULES}\n\n"
         f"開場白和對話範例的文筆：\n{WRITING_RULES.strip()}\n\n"
         f"{_JSON_RULES}\n\n"
@@ -455,7 +481,7 @@ def build_card_messages(
     return _messages(_system(_CARD_SYSTEM), user)
 
 
-def build_greeting_messages(card: dict, style: str) -> list[dict]:
+def build_greeting_messages(card: dict, style: str, existing: list[str]) -> list[dict]:
     """
     依已完成的角色卡再寫一則開場白。
     每則單獨請求、直接輸出純文字，避免要求模型一次在 JSON 裡寫好幾篇長文。
@@ -463,12 +489,14 @@ def build_greeting_messages(card: dict, style: str) -> list[dict]:
     user = (
         f"<角色卡>\n名稱：{card['name']}\n\n{card['description']}\n\n"
         f"{card['personality']}\n\n對話範例：\n{card['mes_example']}\n</角色卡>\n\n"
-        f"<已有的開場白>\n{card['first_mes']}\n</已有的開場白>\n\n"
-        "請為 {{char}} 再寫一則開場白，場景要和已有的不同，長度差不多。\n\n"
-        f"- 風格：{style}\n{_GREETING_RULES}\n"
+        "<已有的開場白>\n" + "\n\n---\n\n".join(existing) + "\n</已有的開場白>\n\n"
+        "請為 {{char}} 再寫一則開場白。"
+        "地點、正在做的事、開頭和結尾的寫法都要和已有的不同。\n\n"
+        f"- 風格：{style}\n{_greeting_length()}{_GREETING_RULES}\n"
         f"{WRITING_RULES.strip()}\n"
         "- 用 {{char}} 代表角色，用 {{user}} 代表使用者\n"
-        "- 使用和角色卡相同的語言與字形\n\n"
+        "- {{user}} 是新登場的陌生人，不是故事裡的任何角色。不要設定 {{user}} 的身份、外貌、傷勢\n"
+        f"{language_rule(card['description'] + card['first_mes'])}\n\n"
         "只輸出開場白本身，不要加標題或說明。"
     )
     return _messages(_system("你負責為角色扮演撰寫開場白。"), user)
@@ -486,8 +514,7 @@ _WORLDBOOK_RULES = """\
 - 只用資料裡有的內容，不要編造。資料少就寫短一點
 - content 開頭先寫出名稱，並說明它是什麼
 - keywords 寫 3～6 個聊天時會打出來的詞，包含名稱和簡稱，不要寫「城」「劍」這種太常見的詞
-- 不要提到「小說」「原文」「資料」
-- 使用和資料相同的語言與字形"""
+- 不要提到「小說」「原文」「資料」"""
 
 # 不同類型應該寫清楚的重點
 _WORLDBOOK_FOCUS = {
@@ -520,7 +547,7 @@ def build_worldbook_messages(entry: dict) -> list[dict]:
         f"{contents}\n"
         "</設定資料>\n\n"
         f"請為「{entry['name']}」製作世界書條目。\n\n"
-        f"規則：\n{_WORLDBOOK_RULES}\n"
+        f"規則：\n{_WORLDBOOK_RULES}\n{language_rule(contents)}\n"
         f"- 重點寫：{focus}。資料裡沒有的就跳過\n"
         f"- {style}\n\n"
         f"{_JSON_RULES}\n\n"

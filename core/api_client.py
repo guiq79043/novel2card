@@ -12,6 +12,7 @@ import core.logger as log
 import core.usage as usage
 from core.config import get, max_tokens_for
 from core.errors import StepError
+from core.language import count_mixed
 from core.http_client import ApiError, ChatClient, check_abort
 from core.prompts import build_repair_messages
 
@@ -167,7 +168,7 @@ def _is_setup_error(e: Exception) -> bool:
     return e.status in (400, 403, 429) and any(hint in body for hint in _SETUP_HINTS)
 
 # 可有可無的參數：API 不接受時拿掉重送，並記住 (模型, 參數) 之後不再嘗試
-_OPTIONAL_PARAMS = ("temperature", "stream_options")
+_OPTIONAL_PARAMS = ("temperature", "stream_options", "thinking")
 _unsupported: set[tuple[str, str]] = set()
 
 
@@ -266,7 +267,8 @@ def call_api(
     temperature: float = 0.4,
     max_tokens: int | None = None,       # None = 不指定，使用模型上限
     timeout: int = 600,                  # 多久沒收到新資料算逾時（秒）
-    thinking_mode: str | bool = "auto",  # "auto" | False
+    thinking_mode: str | bool = "auto",  # "auto" = 由模型決定 | False = 要求不要思考
+    source: str = "",                    # 原始資料，用來檢查輸出有沒有混用繁簡
 ) -> str | None:
     """
     統一 API 呼叫入口。
@@ -284,29 +286,37 @@ def call_api(
         temperature=temperature,
         stream_options={"include_usage": True},  # 回報 token 用量與快取命中
     )
+    if thinking_mode in (False, "false"):
+        # DeepSeek 等模型預設會先思考再回答，思考的 token 也照輸出計費
+        params["thinking"] = {"type": "disabled"}
     for name in _OPTIONAL_PARAMS:
-        if (model, name) in _unsupported:
+        if name in params and (model, name) in _unsupported:
             del params[name]
     if max_tokens:
         params["max_tokens"] = max_tokens
 
     global _cooldown_until
     attempt = 1
+    mixed: str | None = None  # 混用繁簡的第一次輸出
     while True:
         _pause(_cooldown_until - time.monotonic())
         check_abort()
         try:
-            content = _stream_once(client, params, timeout)
-            if thinking_mode not in (False, "false"):
-                content = _strip_think_tags(content)
-            content = content.strip()
+            content = _strip_think_tags(_stream_once(client, params, timeout))
             if not content:
                 raise ValueError("API 回傳空內容")
+            if mixed is not None:  # 已重試過一次，選混用較少的
+                return min(mixed, content, key=lambda c: count_mixed(c, source))
+            # 長篇輸出裡零星幾個字不值得重送整個請求
+            if count_mixed(content, source) > len(content) / 1000:
+                log.info("輸出混用繁體與簡體，重試一次")
+                mixed = content
+                continue
             return content
 
         except _OutputRejected as e:
             log.error(f"API 輸出不可用：{e}")
-            return None
+            return mixed
 
         except Exception as e:
             check_abort()  # 連線是被我們自己切斷的，不是 API 的問題
@@ -334,10 +344,10 @@ def call_api(
                 ) from None
             if status in _FATAL_STATUS:
                 log.error(f"API 拒絕請求：{err_str}")
-                return None
+                return mixed
             if attempt >= retry_limit:
                 log.error(f"API 呼叫失敗（第 {attempt} 次，已達上限）：{err_str}")
-                return None
+                return mixed
 
             is_rate_limit = (
                 status == 429 or "429" in err_str or "rate limit" in err_str.lower()

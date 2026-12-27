@@ -158,6 +158,34 @@ class PipelineCase(unittest.TestCase):
         self.call()
         self.assertEqual(len(FakeAPI.requests), 3)  # 第二次呼叫不再試 temperature
 
+    def test_thinking_can_be_disabled(self):
+        FakeAPI.reply = lambda b: ("<think>x</think>好", "stop")
+        self.assertEqual(self.call(), "好")
+        self.assertNotIn("thinking", FakeAPI.requests[-1])
+        self.assertEqual(self.call(thinking_mode=False), "好")
+        self.assertEqual(FakeAPI.requests[-1]["thinking"], {"type": "disabled"})
+        # 不認得這個參數的 API：自動拿掉
+        FakeAPI.reply = lambda b: (400, "Unknown parameter: 'thinking'") if "thinking" in b else ("好", "stop")
+        self.assertEqual(self.call(thinking_mode=False), "好")
+
+    def test_mapping_lists_titles_of_each_chunk(self):
+        self.split_into(4)
+        self.assertEqual(read_json("data/chunks/mapping.json"),
+                         {f"chunk_{i:03d}.txt": [f"第{i}章"] for i in range(1, 5)})
+
+    def test_mixed_script_output_is_retried_once(self):
+        source = "這是後來說的話，還沒開門"
+        answers = iter(["这样不对", "這樣不對"])
+        FakeAPI.reply = lambda b: (next(answers), "stop")
+        self.assertEqual(self.call(source=source), "這樣不對")
+        answers = iter(["這样不对", "这样不对"])  # 兩次都混用：選較少的，不無限重試
+        self.assertEqual(self.call(source=source), "這样不对")
+        FakeAPI.reply = lambda b: ("这样不对", "stop")
+        before = len(FakeAPI.requests)
+        self.call(source="这是后来说的话")   # 原文就是簡體
+        self.call()                          # 沒有指定原文
+        self.assertEqual(len(FakeAPI.requests) - before, 2)
+
     def test_api_without_usage_support(self):
         FakeAPI.reply = lambda b: (400, "unknown field stream_options") if "stream_options" in b else ("好", "stop")
         self.assertEqual(self.call(), "好")
@@ -342,8 +370,19 @@ class PipelineCase(unittest.TestCase):
 
     def test_writing_rules_reach_card_and_greeting(self):
         card = dict(name="n", description="d", personality="p", mes_example="m", first_mes="f")
-        for messages in (prompts.build_card_messages("林夜", "x"), prompts.build_greeting_messages(card, "s")):
+        for messages in (prompts.build_card_messages("林夜", "x"), prompts.build_greeting_messages(card, "s", ["f"])):
             self.assertIn(prompts.WRITING_RULES.strip(), messages[1]["content"])
+
+    def test_language_is_detected_from_source(self):
+        for text, expected in (("這是後來說的話", "繁體中文"), ("这是后来说的话", "简体中文"), ("Hello", "相同的語言")):
+            self.assertIn(expected, user_text({"messages": prompts.build_card_messages("x", text)}))
+
+    def test_sparse_character_has_no_minimum_length(self):
+        def request(summary):
+            return user_text({"messages": prompts.build_card_messages("x", summary)})
+        self.assertIn("至少 400 字", request("這" * 2000))
+        self.assertNotIn("至少 400 字", request("這" * 100))
+        self.assertIn("資料很少", request("這" * 100))
 
     def test_multiple_greeting_styles(self):
         Path("data/roles_json").mkdir(parents=True)
@@ -717,7 +756,7 @@ class PipelineCase(unittest.TestCase):
                 name, change = ("夜哥", "被催眠 → 變得聽話") if "甲" in text else ("林夜", "催眠解除 → 害怕失控")
                 return ok({"characters": [{"name": name, "changes": [change]},
                                           {"name": "本名", "changes": ["x"]},
-                                          {"name": "陌生人", "changes": ["y"]}]})
+                                          {"name": "未收錄者", "changes": ["y"]}]})
             if "<角色清單>" in text:
                 return ok([{"canonical": "林夜", "aliases": []}])
             if "製作角色卡" in text:
@@ -738,7 +777,7 @@ class PipelineCase(unittest.TestCase):
         text = user_text(FakeAPI.requests[-1])
         self.assertIn("- 段落 1：被催眠 → 變得聽話\n- 段落 2：催眠解除 → 害怕失控", text)
         self.assertIn("只當成經歷", text)
-        self.assertNotIn("陌生人", text)
+        self.assertNotIn("未收錄者", text)
 
         # 指定時間點：另存一張，只看得到當時的資料
         self.configure(card_until_chunk=1)

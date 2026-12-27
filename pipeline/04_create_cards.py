@@ -7,6 +7,7 @@
 # 成功 → data/cards/{角色名}.json
 # 失敗 → data/cards_draft/{角色名}.json（草稿卡，保留原始資料供手動補完）
 
+import json
 import re
 import time
 from pathlib import Path
@@ -339,13 +340,17 @@ def process_single_character(
         summary = build_character_summary(entries, character_name)
         log.info(f"{character_name}：資料 {original:,} 字，挑選後 {len(summary):,} 字")
 
+    source = json.dumps(entries, ensure_ascii=False)
     raw_content = call_api(
         client=client,
         model=pro_model,
-        messages=build_card_messages(character_name, summary, bool(change_lines(entries))),
+        messages=build_card_messages(
+            character_name, summary, bool(change_lines(entries)), source
+        ),
         temperature=0.5,
         max_tokens=max_tokens_for("analyze"),
         thinking_mode=thinking_mode,
+        source=source,
     )
 
     if raw_content is None:
@@ -380,10 +385,13 @@ def generate_alternate_greetings(
         text = call_api(
             client=client,
             model=pro_model,
-            messages=build_greeting_messages(card_data, style),
+            messages=build_greeting_messages(
+                card_data, style, [card_data["first_mes"], *greetings]
+            ),
             temperature=0.8,
             max_tokens=max_tokens_for("analyze"),
             thinking_mode=thinking_mode,
+            source=card_data["description"] + card_data["first_mes"],
         )
         if text:
             greetings.append(text)
@@ -413,8 +421,6 @@ def main():
     force_overwrite = get("force_overwrite", False)
     last_chunk      = int(get("card_until_chunk", 0) or 0)
     thinking_mode   = get("analyze_thinking_mode", "auto")
-    if thinking_mode in ("false", False):
-        thinking_mode = False
 
     # 驗證必要設定
     require_settings("pro_api_key", "pro_api_base", "pro_model")

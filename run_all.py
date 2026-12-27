@@ -644,9 +644,11 @@ def run_setup():
     cfg["extract_max_tokens"] = _ask_int("性價比模型輸出上限", 0, 0, 10000000)
     cfg["analyze_max_tokens"] = _ask_int("高性能模型輸出上限", 0, 0, 10000000)
 
-    # Think 模式：直接設 auto，進階用戶自己改
-    cfg["extract_thinking_mode"] = "auto"
-    cfg["analyze_thinking_mode"] = "auto"
+    print()
+    print(dim("  DeepSeek 等模型預設會先思考再回答，費用和時間會多出數倍"))
+    thinking = "auto" if _ask_bool("允許模型思考", False) else False
+    cfg["extract_thinking_mode"] = thinking
+    cfg["analyze_thinking_mode"] = thinking
 
     # global_hint
     print()

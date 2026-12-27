@@ -173,6 +173,14 @@ focus_characters:
 
 ------------------------------------------------------------------------
 
+DeepSeek 等模型預設會先思考再回答，思考的內容也照輸出計費。新的設定檔預設關閉。
+**舊的 config.yaml 仍是 `"auto"`**，想加快請自行改成：
+
+```yaml
+extract_thinking_mode: false
+analyze_thinking_mode: false
+```
+
 ## 消耗統計
 
 每個步驟結束時會顯示用了多少 token 和快取命中率，主選單 `[u]`
@@ -368,6 +376,7 @@ worldbook_type_whitelist: ["rule", "item"]
     ├── tests/                回歸測試：python -m unittest discover tests
     ├── core/
     │   ├── api_client.py     API 呼叫、think 處理、JSON 修復
+    │   ├── language.py       繁簡判斷，避免輸出混用兩種字形
     │   ├── prompts.py        所有 prompt 模板（自訂模板在這裡填）
     │   └── ...
     └── pipeline/

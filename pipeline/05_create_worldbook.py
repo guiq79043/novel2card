@@ -283,6 +283,7 @@ def generate_entry(
         temperature=0.4,
         max_tokens=max_tokens_for("analyze"),
         thinking_mode=thinking_mode,
+        source="".join(raw_entry["raw_contents"]),
     )
 
     if raw_content is None:
@@ -410,8 +411,6 @@ def main():
     pro_model       = get("pro_model")
     whitelist       = get("worldbook_type_whitelist", []) or []
     thinking_mode   = get("analyze_thinking_mode", "auto")
-    if thinking_mode in ("false", False):
-        thinking_mode = False
     sleep_interval  = float(get("api_sleep_interval", 2))
 
     # 優先級設定（config 可覆蓋）

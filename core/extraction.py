@@ -163,7 +163,7 @@ def _acceptor(needed: tuple[str, ...]) -> Callable:
 
 
 def _request(messages: list[dict], needed: tuple[str, ...], raw_dirs: list[Path],
-             clients, chunk_name: str) -> dict[str, list]:
+             clients, chunk_name: str, text: str) -> dict[str, list]:
     """
     送出一次擷取請求，回傳 {欄位: 尚未清理的 list}。
     失敗的欄位不會出現在結果中；其餘欄位仍可保存，重跑時只補問缺少的。
@@ -176,6 +176,7 @@ def _request(messages: list[dict], needed: tuple[str, ...], raw_dirs: list[Path]
         temperature=0.3,
         max_tokens=max_tokens_for("extract"),
         thinking_mode=get("extract_thinking_mode", "auto"),
+        source=text,
     )
     if raw is None:
         return {}
@@ -228,12 +229,12 @@ def _present_groups(groups: list[list[str]], text: str, chunk_name: str) -> list
 
 
 def _extract_extra(target: _Target, messages: list[dict], groups: list[list[str]],
-                   clients, chunk_name: str) -> list | None:
+                   clients, chunk_name: str, text: str) -> list | None:
     """
     送出一次額外擷取。有指定角色時，name 統一成主名，並捨棄多寫的其他角色。
     失敗時回傳 None。
     """
-    data = _request(messages, ("characters",), [target.raw_dir], clients, chunk_name)
+    data = _request(messages, ("characters",), [target.raw_dir], clients, chunk_name, text)
     if "characters" not in data:
         return None
 
@@ -331,7 +332,7 @@ def run_extraction(*keys: str):
         if needed:
             data = _request(
                 build_extract_messages(needed, text), needed,
-                [targets[key].raw_dir for key in needed], clients, chunk_name,
+                [targets[key].raw_dir for key in needed], clients, chunk_name, text,
             )
             for key in needed:
                 save(key, key, targets[key].clean(data[key]) if key in data else None)
@@ -346,7 +347,7 @@ def run_extraction(*keys: str):
                 continue
             with usage.step(step_name):
                 items = _extract_extra(
-                    target, build_messages(present, text), present, clients, chunk_name
+                    target, build_messages(present, text), present, clients, chunk_name, text
                 )
             save(key, "characters", items)
             time.sleep(sleep_interval)

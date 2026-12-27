@@ -181,6 +181,7 @@ def main():
     mapping       = {}
     current_chunk = ""
     current_titles: list[str] = []
+    buffer_titles: list[str] = []   # 還在 buffer 裡、尚未確定屬於哪個 chunk 的標題
     chunk_count   = 1
     buffer        = ""
 
@@ -198,7 +199,8 @@ def main():
                 current_chunk += buffer
                 buffer         = ""
 
-            current_titles.append(line_stripped)
+            current_titles += buffer_titles
+            buffer_titles   = [line_stripped]
 
         buffer += line
 
@@ -207,15 +209,17 @@ def main():
                 save_chunk(current_chunk, current_titles, chunk_count, chunks, mapping)
                 chunk_count   += 1
                 current_chunk  = buffer
-                current_titles = []
-                buffer         = ""
+                current_titles = buffer_titles
             else:
-                current_chunk += buffer
-                buffer         = ""
+                current_chunk  += buffer
+                current_titles += buffer_titles
+            buffer        = ""
+            buffer_titles = []
 
     # 處理剩餘內容
     if buffer:
         current_chunk += buffer
+        current_titles += buffer_titles
     if current_chunk.strip():
         save_chunk(current_chunk, current_titles, chunk_count, chunks, mapping)
 

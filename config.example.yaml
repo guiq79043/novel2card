@@ -68,17 +68,15 @@ extract_max_tokens: 0   # 性價比模型
 analyze_max_tokens: 0   # 高性能模型
 
 
-# ===== Think 模式設定 =====
-# 部分模型（如 DeepSeek R1、Gemini 2.5 Pro）在推理時會輸出思考過程
-# 這個設定控制如何處理這些思考內容
-
-# 擷取模型的 think 處理方式：
-#   "auto"  → 自動偵測並過濾（建議，大多數情況用這個）
-#   false   → 完全不處理（確定模型不會輸出 think 內容時用，主要用於調試需求）
-extract_thinking_mode: "auto"
-
-# 分析模型的 think 處理方式（同上）
-analyze_thinking_mode: "auto"
+# ===== 思考模式設定 =====
+# DeepSeek 等模型預設會先思考再回答，思考的內容也照輸出計費。
+# 實測 deepseek-v4-flash 擷取同一段：開啟 2200～4400 tokens，關閉約 1100 tokens；
+# 用 deepseek-v4-pro 生成角色卡時，開啟會慢 5 倍以上，少量樣本中看不出品質差別。
+#
+#   false  → 要求模型不要思考（預設）。不支援這個設定的 API 會自動略過
+#   "auto" → 由模型自己決定
+extract_thinking_mode: false   # 性價比模型（擷取）
+analyze_thinking_mode: false   # 高性能模型（生成）
 
 
 # ===== 全局提示詞注入 =====
